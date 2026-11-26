@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0 — 2026-11-26
+
+AI citations by page and by topic, from real data.
+
+- `scripts/keyword_data.py` 1.1.0: new `ai-mentions` subcommand on DataForSEO's LLM Mentions API, which since 24/11/2026 accepts a page or a section as the target. Options: `--url` (with `--subpaths` for a section), `--domain`, `--keyword` (topic in the question, answer, brand entities or fan-out queries), `--exclude-domain`, `--platform google|chat_gpt`, `--limit`, `--min-ai-volume`. Up to 10 entities. For every answer it returns the question, the cited sources with their positions, the position of the target among them (`cited_position`), the AI search volume and the first and last time the answer was seen. It prints the freshness range and warns that a month-to-month change can be a re-crawl. It refuses ChatGPT outside the United States and English, where there is no data. Checked against the live API (Spain, Google AI Overviews).
+- `engines/ai-search.md`: how to use third-party mention data next to the query panel: topic first, page coverage for pages that already earn citations, competitor pages, and the limits to state in a report.
+- Checked against the DataForSEO notices of 23 and 25/11/2026: the skill sends no `stop_crawl_on_match` (rejected from 30/11/2026), does not call the paid standalone goto converter, and reads none of the six fields leaving the SERP results on 20/01/2027 (`is_image`, `is_video`, `is_featured_snippet`, `is_malicious`, `is_web_story`, `amp_version`).
+
 ## 1.5.0 — 2026-11-16
 
 Slash commands, and keyword data from a real source instead of the model's memory.

@@ -68,6 +68,16 @@ DFS_IDEAS = [{"seed_keywords": ["seo"], "items": [
      "keyword_properties": None, "search_intent_info": None}]}]
 
 
+DFS_MENTIONS = [{"total_count": 3, "items_count": 2, "items": [
+    {"platform": "google", "question": "precio instalar aire", "ai_search_volume": 1900,
+     "first_response_at": "2025-08-01 10:00:00 +00:00", "last_response_at": "2026-11-20 10:00:00 +00:00",
+     "sources": [{"position": 1, "domain": "tienda.com", "url": "https://tienda.com/aire"},
+                 {"position": 3, "domain": "www.a.com", "url": "https://www.a.com/precios/aire/"}]},
+    {"platform": "google", "question": "mejor aire", "ai_search_volume": 480,
+     "first_response_at": "2025-09-01 10:00:00 +00:00", "last_response_at": "2026-08-31 10:00:00 +00:00",
+     "sources": [{"position": 1, "domain": "otra.com", "url": "https://otra.com/"}]}]}]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -89,6 +99,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, dfs_envelope(DFS_VOLUME))
         if "keyword_ideas" in self.path:
             return self._send(200, dfs_envelope(DFS_IDEAS))
+        if "llm_mentions" in self.path:
+            return self._send(200, dfs_envelope(DFS_MENTIONS, cost=0.102))
         if task.get("keyword") == "sinsaldo":
             return self._send(200, dfs_envelope(None, cost=0, task_code=40200))
         res = dfs_serp(task["keyword"])
