@@ -265,6 +265,75 @@ class KeywordDataTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("40200", err)
 
+    # ---- AI mentions (LLM Mentions)
+    def test_ai_mentions_url_section_cited_position(self):
+        code, out, err = self.run_cmd("ai-mentions", "--url", "https://a.com/precios/", "--subpaths", "--format", "json")
+        self.assertEqual(code, 0, err)
+        task = mock_apis.DFS_LAST["task"]
+        self.assertTrue(mock_apis.DFS_LAST["path"].endswith("/ai_optimization/llm_mentions/search/live"))
+        self.assertEqual(task["target"], [{"url": "https://a.com/precios/", "search_scope": ["sources"],
+                                           "include_subpaths": True}])
+        self.assertEqual((task["location_code"], task["language_code"], task["platform"]), (2724, "es", "google"))
+        rows = json.loads(out)
+        self.assertEqual([r["cited_position"] for r in rows], [3, None])  # www. and subpath match; other page not
+        self.assertIn("2 of 3", err)
+        self.assertIn("cited as a source in 1 of 2", err)
+        self.assertIn("between 2026-08-31 and 2026-11-20", err)
+        self.assertIn("$0.1020", err)
+
+    def test_ai_mentions_exact_url_without_subpaths_does_not_match_child(self):
+        code, out, _ = self.run_cmd("ai-mentions", "--url", "https://a.com/precios/", "--format", "json")
+        self.assertEqual([r["cited_position"] for r in json.loads(out)], [None, None])
+
+    def test_ai_mentions_keyword_csv_and_filters(self):
+        code, out, err = self.run_cmd("ai-mentions", "--keyword", "aire", "--exclude-domain", "www.tienda.com",
+                                      "--min-ai-volume", "100", "--limit", "50")
+        self.assertEqual(code, 0, err)
+        task = mock_apis.DFS_LAST["task"]
+        self.assertEqual(task["target"], [{"keyword": "aire", "search_scope": ["question"], "match_type": "word_match"},
+                                          {"domain": "tienda.com", "search_filter": "exclude"}])
+        self.assertEqual(task["filters"], [["ai_search_volume", ">=", 100]])
+        self.assertEqual(task["limit"], 50)
+        rows = list(csv.DictReader(io.StringIO(out)))
+        self.assertEqual(rows[0]["source_domains"], "tienda.com | www.a.com")
+        self.assertNotIn("cited as a source", err)  # no url/domain target, nothing to count
+
+    def test_cited_position_edge_cases(self):
+        cp = self.kd._cited_position
+        # query strings ignored on both sides, also with --subpaths
+        self.assertEqual(cp([{"position": 2, "url": "https://a.com/precios/?utm=1"}], ["https://a.com/precios/"],
+                            False, []), 2)
+        self.assertEqual(cp([{"position": 4, "url": "https://a.com/precios/aire?x=1"}], ["https://a.com/precios?y=2"],
+                            True, []), 4)
+        # subdomains only with --subdomains; source without url falls back to its domain
+        src = [{"position": 1, "url": "https://blog.a.com/x"}]
+        self.assertIsNone(cp(src, [], False, ["a.com"]))
+        self.assertEqual(cp(src, [], False, ["https://www.a.com/"], subdomains=True), 1)
+        self.assertEqual(cp([{"position": 5, "domain": "www.a.com"}], [], False, ["a.com"]), 5)
+        self.assertIsNone(cp([{"position": 1}], ["https://a.com/"], True, []))
+
+    def test_exclude_domain_normalised(self):
+        self.run_cmd("ai-mentions", "--keyword", "x", "--exclude-domain", "https://www.B.com/ruta")
+        self.assertEqual(mock_apis.DFS_LAST["task"]["target"][1], {"domain": "b.com", "search_filter": "exclude"})
+
+    def test_ai_mentions_refuses_bad_input(self):
+        for args, msg in ((["ai-mentions"], "at least one"),
+                          (["ai-mentions", "--url", "a.com/x"], "https://"),
+                          (["ai-mentions", "--keyword", "x", "--platform", "chat_gpt"], "United States"),
+                          (["ai-mentions", "--keyword", "x", "--limit", "5000"], "between 1 and 1000"),
+                          (["ai-mentions"] + sum((["--domain", f"d{i}.com"] for i in range(11)), []), "10 at most")):
+            code, _, err = self.run_cmd(*args)
+            self.assertEqual(code, 2, args)
+            self.assertIn(msg, err)
+
+    def test_ai_mentions_dry_run(self):
+        mock_apis.DFS_LAST.clear()
+        code, out, err = self.run_cmd("ai-mentions", "--domain", "https://www.A.com/x", "--dry-run")
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn('"domain": "a.com"', err)
+        self.assertIn("per returned row", err)
+        self.assertEqual(mock_apis.DFS_LAST, {})
+
 
 if __name__ == "__main__":
     unittest.main()

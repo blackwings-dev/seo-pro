@@ -171,6 +171,17 @@ All operators above publish IP ranges for verification (OpenAI per-agent JSON fi
 
 Don't merge metrics with different definitions into one "AI visibility score" without documenting weights, coverage and bias. This complements shared 148.
 
+**Third-party mention data (panel at scale, not a replacement for A14–A15).** Since November 2026 DataForSEO's LLM Mentions API accepts a page or a whole section as the target, besides a domain or a keyword. `scripts/keyword_data.py ai-mentions` uses it: the AI answers that cite a URL (`--url`, `--subpaths` for a section), a domain, or that mention a topic in the question (`--keyword`). Each answer comes back with its question, cited sources and their positions, an AI search volume estimate and the first and last time the answer was seen. Run it with `--dry-run` first: it is billed per request plus per returned row, and an empty result is still billed. What it is good for:
+- **Topic first, not brand first.** `--keyword "<topic>"` shows which pages and page types the engine cites for that topic and with which questions. It works even when the site is cited nowhere, which is the usual case for small sites. Copy the *structure* of the pages that keep being cited, never their text.
+- **Page coverage (metric 3) for pages that already earn citations.** Check a page or section that already appears; for new or small sites expect zero rows, and record that as a valid baseline.
+- **Competitor pages.** Give a competitor's URL to see which questions their page answers for the engine.
+
+Limits to state in any report:
+- Coverage depends on the provider's own query sample, not on the whole market.
+- `ai_search_volume` is the provider's estimate.
+- ChatGPT data exists only for the United States in English; Google AI Overviews covers many countries, Spain and Spanish included.
+- Answers are refreshed unevenly: the script prints the oldest and newest `last_response_at`. A month-to-month gain or loss can be a re-crawl rather than a real change, so never present it as exact rank tracking.
+
 ### A17. Test changes like experiments — High
 - **How:** a specific hypothesis; comparable pages with an untouched control group where possible; one substantive change at a time, logged with date and URLs; the same panel repeated several times; check the funnel stage affected (access → retrieval → citation → traffic → business); account for seasonality, product changes, engine updates, brand campaigns and analytics changes; accept null results and call small or uncontrolled findings *directional*.
 

@@ -16,6 +16,9 @@ Usage:
   python3 keyword_data.py serp --keywords-file kws.txt --format json --out serps.json
   python3 keyword_data.py kw-cluster --serp-file serps.json --volumes volume.csv --min-shared 3 --out clusters.json
   python3 keyword_data.py kw-cluster --keywords-file kws.txt --format csv --out clusters.csv   # fetches the SERPs itself
+  python3 keyword_data.py ai-mentions --url https://example.com/precios/ --out mentions.csv   # AI answers citing a page
+  python3 keyword_data.py ai-mentions --url https://example.com/blog/ --subpaths --format json   # a whole section
+  python3 keyword_data.py ai-mentions --keyword "aire acondicionado" --limit 200   # which pages AI cites on a topic
   Add --dry-run to any call to see the requests that would be sent (no credentials, no network, no cost).
 
 Common options: --location-code (default 2724, Spain) and --language-code (default es); --max-keywords (default 200)
@@ -45,12 +48,13 @@ import urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import search_data as _sd  # noqa: E402  (shared HTTP client with retries and CSV writer)
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 DFS_BASE = os.environ.get("DATAFORSEO_API_BASE", "https://api.dataforseo.com/v3")
 EP_VOLUME = "/keywords_data/google_ads/search_volume/live"
 EP_IDEAS = "/dataforseo_labs/google/keyword_ideas/live"
 EP_SERP = "/serp/google/organic/live/advanced"
+EP_MENTIONS = "/ai_optimization/llm_mentions/search/live"
 VOLUME_BATCH = 1000   # DataForSEO limit per search_volume request
 IDEAS_SEEDS = 200     # DataForSEO limit of seed keywords per keyword_ideas request
 ApiError = _sd.ApiError
@@ -421,6 +425,115 @@ def kw_cluster(args) -> int:
     return 0
 
 
+# ------------------------------------------------------------------------------------------- AI mentions
+
+def _bare_domain(d: str) -> str:
+    """'https://www.A.com/x' -> 'a.com' (the form LLM Mentions expects: no scheme, no www., no path)."""
+    return d.strip().lower().removeprefix("https://").removeprefix("http://").removeprefix("www.").split("/")[0]
+
+
+def _page_key(url: str) -> str:
+    """norm_url without query string: a cited page with tracking parameters is still the same page."""
+    return norm_url(url).split("?")[0]
+
+
+def build_mentions_task(args) -> dict:
+    """LLM Mentions target from --url/--domain/--keyword/--exclude-domain. Up to 10 entities, at least one included."""
+    target: list[dict] = []
+    for u in args.url or []:
+        if not u.startswith(("http://", "https://")):
+            raise ApiError(f"--url needs a full URL with https:// ({u!r}).")
+        target.append({"url": u, "search_scope": [args.scope], "include_subpaths": bool(args.subpaths)})
+    for d in args.domain or []:
+        target.append({"domain": _bare_domain(d), "search_scope": [args.scope],
+                       "include_subdomains": bool(args.subdomains)})
+    for k in args.keyword or []:
+        target.append({"keyword": k.strip(), "search_scope": [args.keyword_scope], "match_type": args.match})
+    if not target:
+        raise ApiError("Give at least one --url, --domain or --keyword.")
+    for d in args.exclude_domain or []:
+        target.append({"domain": _bare_domain(d), "search_filter": "exclude"})
+    if len(target) > 10:
+        raise ApiError(f"{len(target)} target entities: LLM Mentions accepts 10 at most.")
+    if args.platform == "chat_gpt" and (args.location_code != 2840 or args.language_code != "en"):
+        raise ApiError("chat_gpt mentions exist only for the United States in English: add --location-code 2840 "
+                       "--language-code en, or use --platform google (AI Overviews, many countries).")
+    if not 1 <= args.limit <= 1000:
+        raise ApiError("--limit must be between 1 and 1000 (every returned row is billed).")
+    task = {"target": target, **_loc(args), "platform": args.platform, "limit": args.limit,
+            "order_by": ["ai_search_volume,desc"]}
+    if args.min_ai_volume:
+        task["filters"] = [["ai_search_volume", ">=", args.min_ai_volume]]
+    return task
+
+
+def _cited_position(sources: list[dict], urls: list[str], subpaths: bool, domains: list[str],
+                    subdomains: bool = False) -> int | None:
+    """Best (lowest) position among the sources that match a --url or --domain target; None if not cited.
+    Query strings are ignored on both sides; subdomains count only with --subdomains."""
+    keys = [_page_key(u) for u in urls]
+    doms = [_bare_domain(d) for d in domains]
+    best = None
+    for s in sources:
+        su = s.get("url") or ""
+        nk = _page_key(su) if su else ""
+        host = _host(su).removeprefix("www.") if su else (s.get("domain") or "").lower().removeprefix("www.")
+        hit = any(nk and (nk == k or (subpaths and nk.startswith(k + "/"))) for k in keys) \
+            or any(host == d or (subdomains and host.endswith("." + d)) for d in doms)
+        pos = s.get("position")
+        if hit and isinstance(pos, int) and (best is None or pos < best):
+            best = pos
+    return best
+
+
+def parse_mentions(tasks: list[dict], urls: list[str], subpaths: bool, domains: list[str],
+                   subdomains: bool = False) -> tuple[list[dict], int | None]:
+    rows, total = [], None
+    for t in tasks:
+        for res in t.get("result") or []:
+            total = res.get("total_count", total)
+            for it in res.get("items") or []:
+                sources = it.get("sources") or []
+                rows.append({
+                    "question": it.get("question"), "ai_search_volume": it.get("ai_search_volume"),
+                    "platform": it.get("platform"), "cited_position": _cited_position(sources, urls, subpaths, domains, subdomains),
+                    "first_response_at": it.get("first_response_at"), "last_response_at": it.get("last_response_at"),
+                    "source_domains": [s.get("domain") for s in sources if s.get("domain")],
+                    "sources": [{"position": s.get("position"), "domain": s.get("domain"), "url": s.get("url"),
+                                 "title": s.get("title")} for s in sources]})
+    return rows, total
+
+
+def ai_mentions(args) -> int:
+    task = build_mentions_task(args)
+    if args.dry_run:
+        print(f"DRY RUN  POST {DFS_BASE}{EP_MENTIONS}  {json.dumps(task, ensure_ascii=False)}", file=sys.stderr)
+        print("DRY RUN  1 request; nothing sent, nothing charged. Billed per request plus per returned row "
+              "(--limit caps the rows; an empty answer is still billed).", file=sys.stderr)
+        return 0
+    meter = Meter()
+    rows, total = parse_mentions(meter.post(EP_MENTIONS, task, "ai-mentions"), args.url or [], args.subpaths,
+                                 args.domain or [], args.subdomains)
+    meter.summary()
+    shown = f"{len(rows)} of {total}" if total is not None else str(len(rows))
+    print(f"{shown} AI answers match the target ({args.platform}, {args.location_code}/{args.language_code}).",
+          file=sys.stderr)
+    if args.url or args.domain:
+        cited = sum(1 for r in rows if r["cited_position"] is not None)
+        print(f"target cited as a source in {cited} of {len(rows)} returned answers.", file=sys.stderr)
+    dates = sorted(r["last_response_at"][:10] for r in rows if isinstance(r.get("last_response_at"), str))
+    if dates:
+        print(f"answers last refreshed between {dates[0]} and {dates[-1]}; compare months with care, a change can be "
+              "a re-crawl rather than a real gain or loss.", file=sys.stderr)
+    if args.format == "json":
+        _emit(rows, args, [])
+    else:
+        _emit([{**{k: v for k, v in r.items() if k != "sources"}, "source_domains": " | ".join(r["source_domains"])}
+               for r in rows], args, ["question", "ai_search_volume", "cited_position", "platform", "first_response_at",
+                                      "last_response_at", "source_domains"])
+    return 0
+
+
 # ------------------------------------------------------------------------------------------- CLI
 
 def _common(s, fmt_default: str):
@@ -459,6 +572,30 @@ def main(argv=None) -> int:
     s.add_argument("--volumes", help="CSV from kw-volume (keyword, search_volume) to order clusters and add volume")
     s.add_argument("--min-shared", type=int, default=3, help="shared top-10 URLs needed to group (default 3)")
     s.set_defaults(fn=kw_cluster)
+    s = sub.add_parser("ai-mentions", help="AI answers (Google AI Overviews or ChatGPT) that cite a page, section, "
+                       "domain or mention a topic (LLM Mentions)")
+    s.add_argument("--url", action="append", help="page URL to look for among cited sources (repeatable)")
+    s.add_argument("--subpaths", action="store_true", help="--url also matches every page below it (a section)")
+    s.add_argument("--domain", action="append", help="domain to look for (repeatable)")
+    s.add_argument("--subdomains", action="store_true", help="--domain also matches its subdomains")
+    s.add_argument("--scope", choices=("sources", "search_results", "any"), default="sources",
+                   help="where --url/--domain must appear (default sources: cited in the answer)")
+    s.add_argument("--keyword", action="append", help="topic that must appear in the answer data (repeatable)")
+    s.add_argument("--keyword-scope", choices=("any", "question", "answer", "brand_entities", "fan_out_queries"),
+                   default="question", help="where --keyword must appear (default question)")
+    s.add_argument("--match", choices=("word_match", "partial_match"), default="word_match")
+    s.add_argument("--exclude-domain", action="append", help="drop answers that involve this domain (repeatable)")
+    s.add_argument("--platform", choices=("google", "chat_gpt"), default="google",
+                   help="google = AI Overviews (default); chat_gpt only for --location-code 2840 --language-code en")
+    s.add_argument("--limit", type=int, default=100, help="answers to return (default 100, max 1000; billed per row)")
+    s.add_argument("--min-ai-volume", type=int, default=0, help="drop answers below this AI search volume")
+    s.add_argument("--location-code", type=int, default=2724, help="DataForSEO location code (default 2724, Spain)")
+    s.add_argument("--language-code", default="es", help="language code (default es)")
+    s.add_argument("--dry-run", action="store_true", help="show the request, send nothing, charge nothing")
+    s.add_argument("--pause", type=float, default=0.0, help=argparse.SUPPRESS)
+    s.add_argument("--format", choices=("csv", "json"), default="csv")
+    s.add_argument("--out")
+    s.set_defaults(fn=ai_mentions)
     args = ap.parse_args(argv)
     try:
         return args.fn(args) or 0

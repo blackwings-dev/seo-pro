@@ -75,7 +75,9 @@ references points to a source you can check.
   URLs and splits brand from non-brand.
 - **Keyword data you can check.** `keyword_data.py` pulls search volume, ideas and the real
   Google top 10 from DataForSEO and clusters keywords by shared URLs, with no LLM in the
-  numbers. It prints the cost the API reports, refuses lists above a cap and has a dry run.
+  numbers. `ai-mentions` lists the Google AI Overviews (or ChatGPT, US only) answers that cite
+  a page, a section or a domain, or that are about a topic, with their sources and freshness.
+  It prints the cost the API reports, refuses lists above a cap and has a dry run.
 - **Slash commands.** `/seo-pro:seo-check`, `/seo-pro:schema`, `/seo-pro:clusters` and
   `/seo-pro:brief` route to the skill and the scripts; they never invent numbers or data.
 - **Implements, doesn't just advise.** Next.js App Router code, plus Astro, WordPress,
@@ -193,7 +195,7 @@ plugins/seo-pro/skills/seo-pro/
 └── scripts/
     ├── seo_audit.py               the auditor (optional JavaScript rendering, HTML report)
     ├── crawl_logs.py              server-log analysis: search and AI bots, verified
-    ├── keyword_data.py            keyword volume, ideas, SERP and clusters (DataForSEO)
+    ├── keyword_data.py            keyword volume, ideas, SERP, clusters and AI mentions (DataForSEO)
     └── search_data.py             Search Console, Bing Webmaster and Core Web Vitals data
 ```
 
@@ -285,7 +287,12 @@ and competition), `kw-ideas` (Labs keyword ideas), `serp` (organic top 10; the
 31/10/2026 are resolved by DataForSEO itself with `resolve_goto_urls`, which adds up to 40 s per
 request; any that stay opaque are flagged `unresolved` and left out of the clustering, which
 reports how many) and `kw-cluster`, a deterministic clustering: keywords whose top 10 share at least
-`--min-shared` URLs (default 3) form a cluster around the highest-volume keyword. Defaults are
+`--min-shared` URLs (default 3) form a cluster around the highest-volume keyword. `ai-mentions`
+uses the LLM Mentions API, which has accepted pages and sections as targets since 24/11/2026:
+`--url` (`--subpaths` for a section), `--domain` or `--keyword`. It returns each AI answer's
+question, cited sources and positions, `cited_position` for the target, AI search volume and first
+and last seen dates. It is billed per request plus per returned row, an empty result included.
+Defaults are
 Spain and Spanish (`--location-code 2724 --language-code es`). Every request is billed by
 DataForSEO: the script prints the cost the API returns, `--max-keywords` (default 200) refuses
 longer lists instead of truncating them, and `--dry-run` shows the requests without credentials
