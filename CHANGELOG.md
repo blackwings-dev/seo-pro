@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.0 — 2026-11-27
+
+Triggering, a myth about GEO scores, INP in three phases and a test that guards the handling of crawled content.
+
+- `SKILL.md` `description` rewritten so the skill activates on what people actually type ("I want more organic traffic", "why is my traffic dropping", "get more sign-ups from Google", "my site doesn't show up on Google", "how do I rank higher"). It keeps the previous trigger words, including video/YouTube and the migrations, measurement, reputation, programmatic pages and governance playbooks; the only phrase dropped to make room is "an operating plan by business type" (still described in the body of the skill). 1011 of the 1,024 characters allowed.
+- `references/myths.md`: "GEO / citability scores predict AI citations" added to the AI search myths. It cites, as a third-party study that is not peer reviewed, the preregistered calibration of Auriti-Labs/geo-optimizer-skill (`research/calibration-2026-10/`): one engine (Perplexity) and one date; its own score did not predict citation (odds ratio 0.96 per 10 points, 95% CI 0.78 to 1.18). The number of pages is not stated because the row-level data is no longer published.
+- `references/phase-1-technical.md` (practice 6): INP split into input delay, processing time and presentation delay, with the action for each and `scheduler.yield()` (feature-detected, with a `setTimeout` fallback; Chrome and Edge 129+, Firefox 142+, not Safari). Source: web.dev.
+- Crawled content is untrusted data: `SKILL.md` and the eleven references that run the scripts or read pages, logs or API data now say so expressly. New `tests/test_untrusted_content.py` fails if one of them stops saying it or if a new reference that handles crawled content does not.
+
 ## 1.6.0 — 2026-11-26
 
 AI citations by page and by topic, from real data.
