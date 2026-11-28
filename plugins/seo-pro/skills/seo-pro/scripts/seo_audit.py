@@ -686,7 +686,7 @@ class Audit:
         # (developers.google.com/search/docs/crawling-indexing/googlebot, checked 2026-11-28).
         if len(r.body) > GOOGLEBOT_HTML_LIMIT or r.truncated:
             self.add("warning", "126, 6", "HTML is larger than 2 MB (uncompressed): Googlebot only crawls the first 2 MB of each "
-                     "file for Google Search, so what lies beyond is not considered for indexing, and the page is very heavy "
+                     "HTML file for Google Search, so what lies beyond is not considered for indexing, and the page is very heavy "
                      "for users", url)
         p = PageParser()
         try:
