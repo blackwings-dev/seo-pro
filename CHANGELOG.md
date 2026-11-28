@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.8.0 — 2026-11-28
+
+Corrections so the skill says what Google's documentation says. Every figure and sentence below was checked against the original Google page on 2026-11-28 (HTML fetched with curl and read in full, not a WebFetch summary).
+
+- `scripts/seo_audit.py` 1.5.0: the HTML size warning now fires above 2 MB of uncompressed HTML (before: 5 MB as transferred), with the message that Googlebot only crawls the first 2 MB of each file for Google Search and what lies beyond is not considered for indexing. Source: developers.google.com/search/docs/crawling-indexing/googlebot ("Googlebot crawls the first 2MB of a supported file type", limit applied to the uncompressed size; the page does not say whether MB is 10^6 or 2^20 bytes, so the smaller value is used). The auditor no longer sends `Accept-Language` (Googlebot sends none). New tests for both.
+- Practice 34 (favicon, `phase-1-technical.md`): "a multiple of 48×48 px" removed. Google asks for a square (1:1) icon of at least 8×8 px and recommends larger than 48×48 px, in BMP, GIF, ICO, PNG, JPEG, PPM or TIFF (SVG is not on the list, so the example now uses PNG). Source: .../appearance/favicon-in-search.
+- Practice 38 (core entity data; expected result no longer promises the site name or logo): the site name comes from `WebSite` structured data on the home page (`name`, `alternateName`) plus `og:site_name`, `<title>`, headings and home-page text, not from `Organization`; `Organization` has no required properties in Google's documentation (`name`, `url`, `logo`, `sameAs`... are recommended). Sources: .../appearance/site-names and .../structured-data/organization.
+- Practice 104: no longer promises a knowledge panel (Google generates them automatically; an eligible entity can claim its own). Source: support.google.com/knowledgepanel/answer/9163198.
+- Practice 140: `sameAs` to Wikidata/Wikipedia marked as not documented by Google (its Organization documentation describes `sameAs` as a page on another site with more information, such as a social or review profile).
+- A10 (entity clarity): relabelled "editorial practice (no official source for AI answers)" instead of "Supported".
+- Practice 102: on forums and social platforms an alias or username is enough (Google's Search Quality Rater Guidelines overview: clear who is responsible and who created the content "even if through an alias or username").
+- Practice 73 (interstitials): no longer described as a page-experience signal. Google says intrusive interstitials make it hard to understand the content and "may lead to poor search performance"; it documents no single signal. Source: .../appearance/avoid-intrusive-interstitials.
+- R9 (reputation): site reputation abuse now states the location-dependent consequence (manual action outside the EEA; categorised as separate from the main domain within the EEA). Google's changelog lists the policy update on 2026-08-28; the 30/08/2026 date in the study guide could not be confirmed on a Google page and is not used.
+- Checked and left unchanged: the FAQ rich result retirement date (7 May 2026, Google's updates page), and the faceted navigation URL in `playbooks/programmatic.md` (the old `/search/docs/crawling-indexing/crawling-managing-faceted-navigation` redirects to the `developers.google.com/crawling/docs/faceted-navigation` the playbook already uses).
+
 ## 1.7.0 — 2026-11-27
 
 Triggering, a myth about GEO scores, INP in three phases and a test that guards the handling of crawled content.

@@ -96,7 +96,7 @@ A link is worth having if **a human would add it even if Google didn't exist** (
 E-E-A-T (Experience, Expertise, Authoritativeness, Trustworthiness) is a quality-evaluation concept, not a single score or switch. Google's quality raters use it to assess search result quality; their ratings do not directly control individual rankings. Make trust, authorship, and evidence visible where it helps people, especially for high-impact topics.
 
 ### 102. Real authors — High
-- **How:** a visible byline with real name, photo, role and relevant background; an author page with bio and links to professional profiles; `Person` JSON-LD as `author` with `url` and `sameAs`. For YMYL topics, review by a professional ("Reviewed by…") with verifiable credentials.
+- **How:** a visible byline with real name, photo, role and relevant background (on forums and social platforms an alias or username is enough: Google's rater overview asks that it be clear who is responsible for the site and who created the content "even if through an alias or username"); an author page with bio and links to professional profiles; `Person` JSON-LD as `author` with `url` and `sameAs`. For YMYL topics, review by a professional ("Reviewed by…") with verifiable credentials.
 - **Avoid:** invented authors or stock photos (deceptive, and easy to detect). High-impact topics: reviewer roles, claims ledger and corrections in `verticals/regulated.md`; news bylines and transparency in `verticals/publishers.md` P1.
 
 ### 103. Experience and empirical evidence — High
@@ -105,7 +105,7 @@ E-E-A-T (Experience, Expertise, Authoritativeness, Trustworthiness) is a quality
 
 ### 104. Consistent brand identity — Medium
 - **How:** same name, logo, short description, NAP and URL across the site, social profiles, directories, Google Business Profile, Wikidata (only if you meet its notability criteria) and `sameAs` (38).
-- **Expected result:** a knowledge panel, or at least consistent recognition of the entity in search engines and AIs.
+- **Expected result:** consistent recognition of the entity in search engines and AIs. Google generates knowledge panels automatically from sources across the web; no markup or profile guarantees one (an eligible entity can claim its panel; support.google.com/knowledgepanel/answer/9163198, checked 2026-11-28).
 
 ### 105. Job postings — Low
 - **How:** if you are genuinely hiring, publish openings on your site with `JobPosting` (they appear in Google for Jobs) and remove them or set `validThrough` once filled. Useful for recruiting; any "legitimacy" benefit for SEO is marginal.
@@ -249,7 +249,7 @@ E-E-A-T (Experience, Expertise, Authoritativeness, Trustworthiness) is a quality
 - **How:** fluid layouts with `max-width` for reading content, container queries, testing on foldables and ultra-wide monitors. Product quality; indirect SEO impact.
 
 ### 140. Entity hierarchy — Medium
-- **How:** name the relevant entities (organisations, regulations, places, brands, people) explicitly and consistently, and relate them in the text and in Schema (`about`, `mentions`, `areaServed`, `sameAs` to Wikidata/Wikipedia when they exist).
+- **How:** name the relevant entities (organisations, regulations, places, brands, people) explicitly and consistently, and relate them in the text and in Schema (`about`, `mentions`, `areaServed`, `sameAs` to official profiles; Google's Organization documentation describes `sameAs` as a page on another site with more information about the organization (a social or review profile) and does not mention Wikidata or Wikipedia, so a Wikidata link is harmless but **not documented by Google**).
 
 ### 141. Map your industry's knowledge graph — Medium
 - **How:** identify the concepts Google associates with your topic (related searches, "People also ask", knowledge panels, Wikipedia categories) and make sure you have content connecting them to your services.
