@@ -280,7 +280,7 @@ Format: **Why** · **How** · **Expected result** · **Avoid** · **Verify**.
 
 ### 34. A proper favicon — Medium
 - **Why:** Google shows it next to your result on mobile and desktop; a recognisable icon improves CTR.
-- **How:** `<link rel="icon" href="/favicon.svg">` (or PNG/ICO), square, **a multiple of 48×48 px**, at a stable crawlable URL; one per host; plus a 180×180 `apple-touch-icon`. It must represent the brand and follow Google's policies (nothing offensive or misleading).
+- **How:** `<link rel="icon" href="/favicon.png">` (or ICO), **square (1:1), at least 8×8 px and recommended larger than 48×48 px**, in a format Google Search supports (BMP, GIF, ICO, PNG, JPEG, PPM, TIFF; SVG is not on Google's list), at a stable crawlable URL (Googlebot and Googlebot-Image must be able to fetch the icon and the home page); one per host; plus a 180×180 `apple-touch-icon`. Source: developers.google.com/search/docs/appearance/favicon-in-search (checked 2026-11-28). It must represent the brand and follow Google's policies (nothing offensive or misleading).
 - **Expected result:** your favicon in search results (can take weeks).
 - **Avoid:** blocking the favicon in robots.txt; changing its URL constantly.
 - **Verify:** the auditor detects `link rel="icon"`.
@@ -316,8 +316,8 @@ Format: **Why** · **How** · **Expected result** · **Avoid** · **Verify**.
 - **AI layer:** per-operator decision table, user-initiated fetchers that ignore robots.txt, WAF verification by IP, and Google's Search Console generative AI control — see `engines/ai-search.md` A2–A7.
 
 ### 38. Core entity structured data — High
-- **Why:** helps Google and AIs identify who is behind the site (name, logo, profiles, contact) and display the site name and logo correctly.
-- **How:** on the home page, `Organization` (or `LocalBusiness`/subtype) JSON-LD with `name`, `url`, `logo` (≥ 112×112 px, crawlable URL), `sameAs` (official profiles), `contactPoint`, and where relevant `legalName`, `vatID`, `address`. Plus `WebSite` with `name` and `alternateName` to control the site name in results. A stable `@id` (`https://example.com/#organization`) to reference it from `Article.publisher`, etc.
+- **Why:** helps Google and AIs identify who is behind the site (name, logo, profiles, contact). The **site name** shown in results comes from `WebSite` structured data on the home page (`name`, `alternateName`), plus `og:site_name`, the `<title>`, headings and other home-page text, not from `Organization`; `Organization` can influence the logo shown in results and knowledge panels.
+- **How:** on the home page (the root of the domain or subdomain), `WebSite` JSON-LD with `name` and, if the site has another common name, `alternateName`: this is what indicates your site name preference. Add `Organization` (or `LocalBusiness`/subtype) JSON-LD too: Google documents **no required properties** for it, and `name`, `url`, `logo` (≥ 112×112 px, crawlable URL), `sameAs` (a page on another site with more information about the organization, such as a social or review profile), `contactPoint` and, where relevant, `legalName`, `vatID`, `address` are recommended. Sources: developers.google.com/search/docs/appearance/site-names and .../structured-data/organization (checked 2026-11-28). A stable `@id` (`https://example.com/#organization`) to reference it from `Article.publisher`, etc.
 - **Expected result:** correct site name and logo on Google; no errors in the Rich Results Test.
 - **Avoid:** data that doesn't match what's visible (address, phone); `sameAs` pointing to third-party profiles.
 - **Verify:** the auditor extracts and validates the JSON-LD; Rich Results Test.

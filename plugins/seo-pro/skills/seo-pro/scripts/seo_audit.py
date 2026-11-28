@@ -44,7 +44,7 @@ from html.parser import HTMLParser
 from typing import Optional
 from xml.etree import ElementTree
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 UA_DEFAULT = ("Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36 (compatible; seo-pro-audit/1.0)")
@@ -112,12 +112,17 @@ class Response:
         return self.headers.get(name.lower(), "")
 
 
+# Googlebot's per-file crawl limit for Google Search (uncompressed). The page does not say whether MB is 10^6 or 2^20
+# bytes; the smaller value is used so a page that is already cut is not missed.
+GOOGLEBOT_HTML_LIMIT = 2_000_000
+
+
 def fetch(url: str, ua: str, timeout: float, method: str = "GET", extra_headers: Optional[dict] = None,
           max_bytes: int = 5_000_000) -> Response:
     host = urllib.parse.urlsplit(url).hostname or ""
     opener = _OPENER_DIRECT if _is_local(host) else _OPENER_PROXY
     headers = {"User-Agent": ua, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-               "Accept-Encoding": "gzip", "Accept-Language": "en;q=0.9,*;q=0.5"}
+               "Accept-Encoding": "gzip"}  # no Accept-Language: Googlebot does not send it
     if extra_headers:
         headers.update(extra_headers)
     req = urllib.request.Request(url, headers=headers, method=method)
@@ -677,9 +682,12 @@ class Audit:
         if "html" not in ctype:
             return pr
         html = decode_body(r)
-        if r.truncated:
-            self.add("warning", "126, 6", "HTML response is larger than 5 MB as transferred: analysis used a truncated copy "
-                     "and the page is very heavy for users and crawlers", url)
+        # Googlebot crawls only the first 2 MB of each file for Google Search, measured uncompressed
+        # (developers.google.com/search/docs/crawling-indexing/googlebot, checked 2026-11-28).
+        if len(r.body) > GOOGLEBOT_HTML_LIMIT or r.truncated:
+            self.add("warning", "126, 6", "HTML is larger than 2 MB (uncompressed): Googlebot only crawls the first 2 MB of each "
+                     "file for Google Search, so what lies beyond is not considered for indexing, and the page is very heavy "
+                     "for users", url)
         p = PageParser()
         try:
             p.feed(html)

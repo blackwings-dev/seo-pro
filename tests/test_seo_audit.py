@@ -85,6 +85,58 @@ class AuditTest(unittest.TestCase):
         self.assertIn("Served HTML vs rendered DOM", html)
 
 
+    def _serve_dir(self, directory, handler_cls=Quiet):
+        handler = functools.partial(handler_cls, directory=directory)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/"
+
+    def _html_findings(self, size_bytes):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        head = "<!doctype html><html lang=\"en\"><head><title>Heavy page for the size check</title></head><body><h1>Heavy</h1><!--"
+        tail = "--></body></html>"
+        with open(os.path.join(d, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write(head + "x" * (size_bytes - len(head) - len(tail)) + tail)
+        base = self._serve_dir(d)
+        j = os.path.join(self.tmp, "big.json")
+        with redirect_stdout(io.StringIO()):
+            seo_audit.main([base, "--skip-variants", "--skip-sitemap", "--delay", "0", "--json", j,
+                            "--output", os.path.join(self.tmp, "big.md")])
+        with open(j, encoding="utf-8") as fh:
+            return [f["message"] for f in json.load(fh)["findings"]]
+
+    def test_html_over_2mb_warns_with_googlebot_limit(self):
+        msgs = self._html_findings(2_100_000)
+        hit = [m for m in msgs if "2 MB" in m]
+        self.assertEqual(len(hit), 1)
+        self.assertIn("Googlebot", hit[0])
+        self.assertIn("not considered for indexing", hit[0])
+
+    def test_html_at_or_under_2mb_does_not_warn(self):
+        msgs = self._html_findings(1_900_000)
+        self.assertFalse([m for m in msgs if "2 MB" in m or "5 MB" in m])
+
+    def test_no_accept_language_header_is_sent(self):
+        seen = []
+
+        class Rec(Quiet):
+            def do_GET(self):
+                seen.append(self.headers.get("Accept-Language"))
+                super().do_GET()
+
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        with open(os.path.join(d, "index.html"), "w", encoding="utf-8") as fh:
+            fh.write("<!doctype html><html lang=\"en\"><head><title>Language header check page</title></head><body><h1>Hi</h1></body></html>")
+        base = self._serve_dir(d, Rec)
+        with redirect_stdout(io.StringIO()):
+            seo_audit.main([base, "--skip-variants", "--skip-sitemap", "--delay", "0",
+                            "--output", os.path.join(self.tmp, "l.md")])
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {None})
+
     def test_nomodule_and_module_scripts_do_not_block(self):
         p = seo_audit.PageParser()
         p.feed('<html><head><script src="/a.js"></script><script src="/poly.js" nomodule></script>'

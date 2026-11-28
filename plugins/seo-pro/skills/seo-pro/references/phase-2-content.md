@@ -258,7 +258,7 @@ Format: **Why** · **How** · **Expected result** · **Avoid** · **Verify**.
 - **Verify:** engagement rate and conversions in analytics.
 
 ### 73. Interstitials and pop-ups — High
-- **Why:** "bounce rate" isn't a ranking factor (GA4 now uses engagement rate instead), but intrusive mobile interstitials are a negative page-experience signal and drive users away.
+- **Why:** "bounce rate" isn't a ranking factor (GA4 now uses engagement rate instead), but Google says intrusive interstitials and dialogs make it hard for it to understand your content and "may lead to poor search performance", and they frustrate users; it documents no single ranking signal for them (developers.google.com/search/docs/appearance/avoid-intrusive-interstitials, checked 2026-11-28).
 - **How:** no pop-ups covering content on arrival from search; if you need them (newsletter), show them after interaction or on exit intent, small and easy to dismiss. Legally required notices (cookies, age verification) are allowed.
 - **Expected result:** the user sees the content they expected instantly.
 - **Avoid:** full-screen pop-ups on load on mobile.

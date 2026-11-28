@@ -132,7 +132,7 @@ All operators above publish IP ranges for verification (OpenAI per-agent JSON fi
 - **Avoid:** invented studies, statistics or "case studies".
 - **Verify:** every figure on priority pages has a source and date.
 
-### A10. Entity clarity and consistency — High · *Supported*
+### A10. Entity clarity and consistency — High · *Editorial practice (no official source for AI answers)*
 - **Why:** answers combine text, images, video, product data and local data; contradictions reduce confidence (Bing makes the same point).
 - **How:** one official name per product/company with consistent variants; prices, stock, hours and specs consistent across pages, feeds, profiles and structured data (shared 104, 140).
 - **Avoid:** repeating the brand name to "teach" the model.
