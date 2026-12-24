@@ -171,6 +171,10 @@ class IntelligenceTest(unittest.TestCase):
         with patch.object(si.kd,"DFS_BASE","https://example.org/v3"),patch.object(si.kd.Meter,"post",side_effect=AssertionError("paid request")):
             self.run_cmd("competitors","--domain","own.com","--allow-paid",expected=2)
 
+    def test_competitors_skip_own_domain(self):
+        tasks=[{"result":[{"items":[{"domain":"www.own.com","intersections":9},{"domain":"rival.com","intersections":3}]}]}]
+        self.assertEqual([r["domain"] for r in si.labs_records("competitors",tasks,{"target":"own.com"})],["rival.com"])
+
     def test_labs_parser_and_meter_cli(self):
         item={"keyword_data":{"keyword":"shoe","keyword_info":{"search_volume":100,"cpc":1},"keyword_properties":{"keyword_difficulty":30}},
               "first_domain_serp_element":{"type":"organic","rank_group":3,"url":"https://rival.com/shoe"}}

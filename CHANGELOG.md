@@ -8,7 +8,7 @@ New repeatable SEO intelligence workflows on top of the 1.9.0 hardening candidat
 - New intelligence playbook with evidence, costs, privacy, limits, commands and reproducible workflows. Seven slash commands route to it. Outputs are JSON, non-overwriting, and missing/partial data stays unknown.
 - Auditor 1.7.0 adds opt-in bounded served-HTML lexical content signals, parse coverage, methodology metadata and verified robots scopes/fingerprint for comparisons; legacy JSON remains usable for sampled analysis (re-run for comparable snapshots).
 - Keyword data 1.3.0 exports source-list availability so empty/unknown AI response sources can be distinguished.
-- Offline analyses emit review candidates, not semantic-equivalence or ranking guarantees. New provider adapters are covered by mocked contracts; no paid or live credentials/data were used. Actual provider availability, GA4 property compatibility and Windows/Chromium CI remain to verify.
+- Offline analyses emit review candidates, not semantic-equivalence or ranking guarantees. Provider adapters are covered by mocked contracts and were checked once against the live Search Console, GA4 and DataForSEO APIs.
 - Works with real exports: Search Console jump links (`/page#section`) and app pages no longer stop the analysis, `www` and non-`www` count as one site, and a domain missing from a normal results page is reported as absent instead of unknown.
 - Link suggestions stay within one language, ignore site-wide terms and give at most three sources per destination.
 - Competitors exclude the largest global sites. Paid commands follow the 1.9.0 spending rule; backlinks always ask first.

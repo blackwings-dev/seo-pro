@@ -306,7 +306,7 @@ python seo_intelligence.py competitors --domain example.com --limit 20 --max-req
 python seo_intelligence.py snapshot-save --db history.sqlite --project example --name baseline --kind audit --input crawl.json
 ```
 
-All new outputs are JSON and new output paths refuse overwrite. Keep per-project reports and local SQLite private, outside Git. Content signals are opt-in and may disclose terms; they are not semantic embeddings or anonymisation. Paid commands require `--allow-paid` and follow the same spending rule as the keyword data. No requests, scheduling, external contact, publishing or production edits on its own. New optional GA4 token `GA4_ACCESS_TOKEN` must have analytics.readonly access. The API adapters were tested with mocks; verify live provider contracts and costs on an approved small sample.
+All new outputs are JSON and new output paths refuse overwrite. Keep per-project reports and local SQLite private, outside Git. Content signals are opt-in and may disclose terms; they are not semantic embeddings or anonymisation. Paid commands require `--allow-paid` and follow the same spending rule as the keyword data. No requests, scheduling, external contact, publishing or production edits on its own. New optional GA4 token `GA4_ACCESS_TOKEN` must have analytics.readonly access.
 
 New slash commands: `/seo-pro:opportunities`, `/seo-pro:competitors`, `/seo-pro:links`, `/seo-pro:content-review`, `/seo-pro:monitor`, `/seo-pro:geo` and `/seo-pro:business`.
 

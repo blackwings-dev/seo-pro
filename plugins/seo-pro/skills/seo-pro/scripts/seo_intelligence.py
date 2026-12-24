@@ -228,7 +228,10 @@ def opportunities(rows, previous=None, min_impressions=100, limit=100):
             "decline_candidates": top(decline,"click_loss"), "not_returned_in_current": top(missing,"prior_clicks"),
             "counts": {"quick_wins":len(quick), "low_ctr_candidates":len(ctr), "possible_cannibalization":len(overlap),
                        "decline_candidates":len(decline), "not_returned_in_current":len(missing)},
-            "limitations": ["Search Console page-level averages and returned queries are not a complete ranking history.",
+            "coverage": {"pairs":len(agg), "pairs_with_min_impressions":sum(x["impressions"]>=min_impressions for x in agg.values()),
+                         "min_impressions":min_impressions},
+            "limitations": ["Pairs under min_impressions are left out: on a small site lower --min-impressions before concluding there is nothing.",
+                            "Search Console page-level averages and returned queries are not a complete ranking history.",
                             "Peer CTR is an internal heuristic, not a Google benchmark or forecast; verify intent, brand, SERP features and device.",
                             "Multiple URLs for a query are not proof of harmful cannibalization; verify time/device and intended page.",
                             "Missing rows are unknown, not zero. Decline comparisons need equivalent non-overlapping cohorts and dates."]}
@@ -498,6 +501,8 @@ def labs_records(cmd, tasks, task):
     rows=[]
     for it in result_items(tasks):
         if cmd=="competitors":
+            if bare(str(it.get("domain") or "").lower())==task["target"]:  # the provider lists the domain itself first
+                continue
             rows.append({"domain":it.get("domain"),"intersections":it.get("intersections"),
                          "avg_position":it.get("avg_position"),"intersecting_metrics":it.get("metrics"),"full_domain_metrics":it.get("full_domain_metrics")})
             continue
