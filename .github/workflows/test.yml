@@ -19,7 +19,8 @@ jobs:
       matrix:
         # 3.9 is the oldest version the scripts promise to support.
         python-version: ['3.9', '3.13']
-        os: [ubuntu-latest, windows-latest]
+        # ubuntu-24.04 on purpose: newer runner images no longer offer Python 3.9.
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - uses: actions/checkout@v4
         with:
