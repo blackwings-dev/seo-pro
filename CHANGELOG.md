@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.0.0 — 2026-12-24
+
+New repeatable SEO intelligence workflows on top of the 1.9.0 hardening candidate; no new dependencies or invented SEO scores.
+
+- New `scripts/seo_intelligence.py` with 14 subcommands: GSC opportunities (position 4–20, weighted peer CTR, possible overlap and matched-period decline); sampled link graph; lexical content review and optional query/topic gap candidates; DataForSEO Labs competitors, ranked keywords and keyword gap; Backlinks Summary; paid, bounded organic rank observations by location/device; fixed AI citation panels from broad exports; GA4 Organic Search landing-page report and commercial path join; immutable local SQLite snapshot save/list/compare.
+- New intelligence playbook with evidence, costs, privacy, limits, commands and reproducible workflows. Seven slash commands route to it. Outputs are JSON, non-overwriting, and missing/partial data stays unknown.
+- Auditor 1.7.0 adds opt-in bounded served-HTML lexical content signals, parse coverage, methodology metadata and verified robots scopes/fingerprint for comparisons; legacy JSON remains usable for sampled analysis (re-run for comparable snapshots).
+- Keyword data 1.3.0 exports source-list availability so empty/unknown AI response sources can be distinguished.
+- Offline analyses emit review candidates, not semantic-equivalence or ranking guarantees. Provider adapters are covered by mocked contracts and were checked once against the live Search Console, GA4 and DataForSEO APIs.
+- Works with real exports: Search Console jump links (`/page#section`) and app pages no longer stop the analysis, `www` and non-`www` count as one site, and a domain missing from a normal results page is reported as absent instead of unknown.
+- Link suggestions stay within one language, ignore site-wide terms and give at most three sources per destination.
+- Competitors exclude the largest global sites. Paid commands follow the 1.9.0 spending rule; backlinks always ask first.
+- New deterministic tests and evaluation scenarios for the new workflows; existing 1.9.0 security gates retained.
+
+## 1.9.0 — 2026-12-23
+
+- Condensed skill entrypoint with explicit audit, strategy and implementation boundaries; all core and specialised references retained.
+- Auditor 1.6.0: authorised origin scope, DNS preflight, bounded decompression and redirect errors, agent-specific robots directives and partial robots coverage; optional renderer network guard. Guard is not a full SSRF sandbox.
+- Search data 1.2.0: no API redirects, bounded response bodies, spreadsheet-safe CSV, many-to-one migration comparisons counting each destination once.
+- Keyword data 1.2.0: no automatic paid POST retries, explicit request cap and optional post-response cost threshold, paid workflow approval.
+- `robots.txt`: a site-wide `Disallow: /` with exceptions is reported as "mostly blocked" and stays critical for Google, Bing and AI search agents; ordinary exclusions such as `/api/` count as "allowed".
+- Changed behaviour: a start URL that redirects to another domain is no longer followed there; the report says so (audit the new URL or add `--allow-origin`). URLs that differ only in the trailing slash count as two pages. Out-of-scope is told apart from a name that does not resolve, which stays critical.
+- `--render` checks every redirect hop, so a page cannot reach your private network through one; public CDNs still load.
+- API errors keep the provider's short message, without keys or query values.
+- Works behind proxies that resolve DNS themselves; `--allow-private` audits your own LAN or VPN sites.
+- Spending rule: up to 25 requests and $0.50 per task without asking, one question beyond that.
+- Crawl logs 1.1.0: default query-value and impostor-IP redaction; failed DNS lookup remains unverified. Added regression tests and clarified CLI/CSV constraints.
+
 ## 1.8.0 — 2026-11-28
 
 Corrections so the skill says what Google's documentation says. Every figure and sentence below was checked against the original Google page on 2026-11-28 (HTML fetched with curl and read in full, not a WebFetch summary).

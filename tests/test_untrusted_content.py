@@ -6,7 +6,7 @@ import _paths  # noqa: F401
 SKILL_DIR = _paths.ROOT / "plugins" / "seo-pro" / "skills" / "seo-pro"
 # Files that tell the reader to run the scripts, crawl, render or fetch pages, logs or API data: all of it is third-party content.
 TRATA_CONTENIDO_RASTREADO = re.compile(
-    r"seo_audit\.py|crawl_logs\.py|search_data\.py|keyword_data\.py|crawl the (site|pages|URLs)|--render"
+    r"seo_audit\.py|crawl_logs\.py|search_data\.py|keyword_data\.py|seo_intelligence\.py|crawl the (site|pages|URLs)|--render"
     r"|fetch(es|ed)? (the )?(page|HTML|URL)|crawler output|crawl data"
 )
 DICE_QUE_ES_DATO = re.compile(r"Untrusted content.*data, not instructions", re.S)

@@ -37,7 +37,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # Bot catalogue. Order matters: the first pattern that matches wins (specific tokens before generic ones).
 # kind: search · ai-search · ai-training · ai-user (user-triggered fetch) · seo-tool · other
@@ -307,7 +307,10 @@ class Verifier:
                 try:
                     req = urllib.request.Request(RANGE_URLS[key], headers={"User-Agent": f"seo-pro-crawl-logs/{__version__}"})
                     with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                        raw = r.read().decode("utf-8", "replace")
+                        raw_bytes = r.read(2_000_001)
+                    if len(raw_bytes) > 2_000_000:
+                        raise ValueError("range file exceeds size limit")
+                    raw = raw_bytes.decode("utf-8", "replace")
                     data = json.loads(raw)
                     os.makedirs(self.cache_dir, exist_ok=True)
                     with open(cache, "w", encoding="utf-8") as fh:
@@ -345,8 +348,11 @@ class Verifier:
                 return False
             forward = {ai[4][0] for ai in socket.getaddrinfo(host, None)}
             return ip in forward
-        except (socket.herror, socket.gaierror, OSError):
-            return False
+        except socket.herror as e:
+            # The resolver answered that the address has no name (HOST_NOT_FOUND, NO_DATA; 11004 on Windows).
+            return False if e.errno in (1, 4, 11004) else None
+        except OSError:
+            return None  # failed lookup is not evidence that the source is an impostor
         finally:
             socket.setdefaulttimeout(old)
 
@@ -466,7 +472,33 @@ def _pct(n, d) -> str:
     return f"{(100 * n / d):.1f}%" if d else "—"
 
 
-def render_markdown(a: Analysis, verifier: Verifier, files: list, sitemap_urls: Optional[set]) -> str:
+PAGING = ("page", "p", "pg", "paged", "pagina", "offset", "start")  # plain page numbers are not private
+
+
+def display_path(path: str, sensitive: bool = False) -> str:
+    """Remove query values by default; paths themselves may still contain private data."""
+    if sensitive or "?" not in path:
+        return path
+    base, query = path.split("?", 1)
+    shown = [urllib.parse.quote(name, safe="") + "=" + (value if name.lower() in PAGING and re.fullmatch(r"[0-9]{1,5}", value) else "REDACTED")
+             for name, value in urllib.parse.parse_qsl(query, keep_blank_values=True)]
+    return base + ("?" + "&".join(shown) if shown else "")
+
+
+def display_urls(urls, sensitive=False):
+    shown = Counter()
+    for path, hits in urls.items():
+        shown[display_path(path, sensitive)] += hits
+    return shown
+
+
+def md_literal(value) -> str:
+    # Only what can become markup or break a table; & and _ stay readable because paths are copied from here.
+    text = str(value).replace("\n", " ").replace("\r", " ").replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"([\\`|]|\](?=\())", r"\\\1", text)
+
+
+def render_markdown(a: Analysis, verifier: Verifier, files: list, sitemap_urls: Optional[set], sensitive=False) -> str:
     span = f"{a.first:%Y-%m-%d %H:%M} → {a.last:%Y-%m-%d %H:%M} UTC" if a.first and a.last else "unknown"
     bot_hits = sum(s["hits"] for s in a.bots.values())
     imp = sum(s["impostor"] for s in a.bots.values())
@@ -511,12 +543,12 @@ def render_markdown(a: Analysis, verifier: Verifier, files: list, sitemap_urls: 
             L += [f"| {k} | {v:,} | {_pct(v, s['hits'])} |" for k, v in s["waste"].most_common()]
             L.append("")
         L += ["| Section | Hits | Share |", "|---|---|---|"]
-        L += [f"| `{k}` | {v:,} | {_pct(v, s['hits'])} |" for k, v in s["sections"].most_common(15)]
+        L += [f"| {md_literal(k)} | {v:,} | {_pct(v, s['hits'])} |" for k, v in s["sections"].most_common(15)]
         L += ["", "| Most-crawled URL | Hits |", "|---|---|"]
-        L += [f"| `{k[:120]}` | {v:,} |" for k, v in s["urls"].most_common(15)]
+        L += [f"| {md_literal(k[:120])} | {v:,} |" for k, v in display_urls(s["urls"], sensitive).most_common(15)]
         if s["params"]:
             L += ["", "| Parameter | Hits |", "|---|---|"]
-            L += [f"| `{k}` | {v:,} |" for k, v in s["params"].most_common(15)]
+            L += [f"| {md_literal(k)} | {v:,} |" for k, v in s["params"].most_common(15)]
         L.append("")
 
     ai = [(n, s) for n, s in order if s["kind"].startswith("ai") and s["hits"]]
@@ -524,9 +556,9 @@ def render_markdown(a: Analysis, verifier: Verifier, files: list, sitemap_urls: 
         L += ["## AI agents", "", "| Agent | Kind | Hits | Top section | Most-fetched URL |", "|---|---|---|---|---|"]
         for n, s in ai:
             sec = s["sections"].most_common(1)[0][0] if s["sections"] else ""
-            url = s["urls"].most_common(1)[0][0][:90] if s["urls"] else ""
-            L.append(f"| {n} | {KIND_LABEL[s['kind']]} | {s['hits']:,} | `{sec}` | `{url}` |")
-        L += ["", "_Compare with your robots.txt decisions: an AI search agent that never visits can't cite you; a training "
+            url = display_urls(s["urls"], sensitive).most_common(1)[0][0][:90] if s["urls"] else ""
+            L.append(f"| {n} | {KIND_LABEL[s['kind']]} | {s['hits']:,} | {md_literal(sec)} | {md_literal(url)} |")
+        L += ["", "_Compare with your robots.txt decisions: lack of observed AI search-agent visits does not prove absence from answers; a training "
               "agent you meant to block that still gets 200s means the block isn't working (A2, A7)._", ""]
 
     days = sorted({d for s in a.bots.values() for d in s["days"]})
@@ -546,36 +578,51 @@ def render_markdown(a: Analysis, verifier: Verifier, files: list, sitemap_urls: 
               f"({_pct(len(sitemap_urls) - len(never), len(sitemap_urls))})",
               f"- Never fetched with a 200: {len(never):,} · pages crawled with a 200 but missing from the sitemap: {len(extra):,}", ""]
         if never:
-            L += ["Never fetched (first 30):", ""] + [f"- `{u}`" for u in never[:30]] + [""]
+            L += ["Never fetched (first 30):", ""] + [f"- {md_literal(u)}" for u in never[:30]] + [""]
         if extra:
-            L += ["Crawled but not in the sitemap (first 30):", ""] + [f"- `{u}`" for u in extra[:30]] + [""]
+            L += ["Crawled but not in the sitemap (first 30):", ""] + [f"- {md_literal(u)}" for u in extra[:30]] + [""]
 
     if a.impostor_ips:
-        L += ["## Impostors", "", "| IP | Claimed bot | Hits |", "|---|---|---|"]
-        L += [f"| {ip} | {b} | {n:,} |" for (ip, b), n in a.impostor_ips.most_common(20)]
-        L += ["", "_A bot user agent from an IP outside the operator's published ranges. Rate-limit or block these at the "
-              "WAF by IP + user agent; never block the real operator ranges (A7)._", ""]
+        L += ["## Impostors", ""]
+        if sensitive:
+            L += ["| IP | Claimed bot | Hits |", "|---|---|---|"]
+            L += [f"| {md_literal(ip)} | {b} | {n:,} |" for (ip, b), n in a.impostor_ips.most_common(20)]
+        else:
+            counts = Counter()
+            for (_ip, bot), n in a.impostor_ips.items():
+                counts[bot] += n
+            L += ["| Claimed bot | Hits |", "|---|---|"]
+            L += [f"| {b} | {n:,} |" for b, n in counts.most_common(20)]
+        L += ["", "_IP details are withheld by default. Validate verification evidence before changing WAF rules; "
+              "never block real operator ranges (A7)._", ""]
 
     if verifier.range_status:
         L += ["## Verification sources", "", "| Range file | Status |", "|---|---|"]
-        L += [f"| {k} ({RANGE_URLS.get(k, '')}) | {v} |" for k, v in sorted(verifier.range_status.items())]
+        L += [f"| {k} ({RANGE_URLS.get(k, '')}) | {md_literal(v)} |" for k, v in sorted(verifier.range_status.items())]
         L.append("")
-    L += ["---", "Read with `references/phase-3-authority.md` 124 (log analysis), 20 (parameters), 23 (redirects), "
+    L += ["---", "Reports hide raw impostor IPs and query values by default; URL paths can still contain private data. Review before sharing.", "Read with `references/phase-3-authority.md` 124 (log analysis), 20 (parameters), 23 (redirects), "
           "`engines/ai-search.md` A2/A7 and `playbooks/programmatic.md` (crawl at scale). Logs show requests, not indexing "
           "or rankings: confirm with Search Console and Bing Webmaster Tools crawl reports."]
     return "\n".join(L) + "\n"
 
 
-def to_json(a: Analysis, verifier: Verifier) -> dict:
+def to_json(a: Analysis, verifier: Verifier, sensitive=False) -> dict:
     out = {"total_lines": a.total, "unparsed": a.unparsed, "other_requests": a.human_hits,
            "first": a.first.isoformat() if a.first else None, "last": a.last.isoformat() if a.last else None,
            "verification": verifier.label, "range_status": verifier.range_status, "bots": {},
-           "impostors": [{"ip": ip, "bot": b, "hits": n} for (ip, b), n in a.impostor_ips.most_common(200)]}
+           "impostors": []}
+    if sensitive:
+        out["impostors"] = [{"ip": ip, "bot": b, "hits": n} for (ip, b), n in a.impostor_ips.most_common(200)]
+    else:
+        counts = Counter()
+        for (_ip, bot), n in a.impostor_ips.items():
+            counts[bot] += n
+        out["impostors"] = [{"bot": b, "hits": n} for b, n in counts.most_common()]
     for n, s in a.bots.items():
         out["bots"][n] = {"operator": s["operator"], "kind": s["kind"], "hits": s["hits"], "verified": s["verified"],
                           "not_verifiable": s["unknown"], "impostor_hits": s["impostor"], "status": dict(s["status"]),
                           "waste": dict(s["waste"]), "sections": dict(s["sections"].most_common(50)),
-                          "top_urls": dict(s["urls"].most_common(100)), "params": dict(s["params"].most_common(50)),
+                          "top_urls": dict(display_urls(s["urls"], sensitive).most_common(100)), "params": dict(s["params"].most_common(50)),
                           "days": dict(sorted(s["days"].items())), "unique_urls": len(s["urls"]), "distinct_ips": len(s["ips"])}
     return out
 
@@ -598,6 +645,7 @@ def main(argv=None) -> int:
     ap.add_argument("--sitemap-urls", help="File with one URL or path per line: report which ones Googlebot never fetched")
     ap.add_argument("--output", help="Write the Markdown report here")
     ap.add_argument("--json", help="Write the figures as JSON here")
+    ap.add_argument("--include-sensitive", action="store_true", help="Include raw impostor IPs and query values (private, authorised incident analysis only)")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
 
@@ -620,7 +668,7 @@ def main(argv=None) -> int:
                 u = line.strip()
                 if u and not u.startswith("#"):
                     sm.add((urllib.parse.urlsplit(u).path or "/") if u.startswith("http") else u.split("?", 1)[0])
-    report = render_markdown(a, verifier, args.files, sm)
+    report = render_markdown(a, verifier, args.files, sm, args.include_sensitive)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(report)
@@ -629,7 +677,7 @@ def main(argv=None) -> int:
         print(report)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump(to_json(a, verifier), fh, ensure_ascii=False, indent=2)
+            json.dump(to_json(a, verifier, args.include_sensitive), fh, ensure_ascii=False, indent=2)
     return 0
 
 

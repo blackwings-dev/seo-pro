@@ -24,6 +24,7 @@ class KeywordDataTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
 
     def run_cmd(self, *args):
         out, err = io.StringIO(), io.StringIO()

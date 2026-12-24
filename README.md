@@ -78,6 +78,7 @@ references points to a source you can check.
   numbers. `ai-mentions` lists the Google AI Overviews (or ChatGPT, US only) answers that cite
   a page, a section or a domain, or that are about a topic, with their sources and freshness.
   It prints the cost the API reports, refuses lists above a cap and has a dry run.
+- **Intelligence workflows (2.0 candidate).** A new dependency-free tool detects first-party opportunities, analyses competitive keyword and backlink samples, builds internal-link graphs, reviews lexical content candidates, keeps immutable local snapshots, tracks fixed rank/GEO panels and joins GA4 organic landing-page outcomes. No invented visibility scores.
 - **Slash commands.** `/seo-pro:seo-check`, `/seo-pro:schema`, `/seo-pro:clusters` and
   `/seo-pro:brief` route to the skill and the scripts; they never invent numbers or data.
 - **Implements, doesn't just advise.** Next.js App Router code, plus Astro, WordPress,
@@ -187,7 +188,8 @@ plugins/seo-pro/skills/seo-pro/
 │   │   ├── measurement.md         X1–X16  attribution vs causation, experiments, alerts
 │   │   ├── reputation.md          R1–R14  digital PR, earned links, disavow, reviews
 │   │   ├── programmatic.md        D1–D12  legitimacy test, thresholds, waves
-│   │   └── governance.md          G1–G14  RACI, prioritisation, QA levels, incidents
+│   │   ├── governance.md          G1–G14  RACI, prioritisation, QA levels, incidents
+│   │   └── intelligence.md        repeatable competitive, GSC, rank, GEO and business analysis
 │   ├── research-method.md         evidence hierarchy and confidence labels
 │   ├── myths.md                   popular advice that is false, outdated or dangerous
 │   ├── nextjs.md                  Next.js App Router implementation with code
@@ -196,7 +198,8 @@ plugins/seo-pro/skills/seo-pro/
     ├── seo_audit.py               the auditor (optional JavaScript rendering, HTML report)
     ├── crawl_logs.py              server-log analysis: search and AI bots, verified
     ├── keyword_data.py            keyword volume, ideas, SERP, clusters and AI mentions (DataForSEO)
-    └── search_data.py             Search Console, Bing Webmaster and Core Web Vitals data
+    ├── search_data.py             Search Console, Bing Webmaster and Core Web Vitals data
+    └── seo_intelligence.py        opportunities, graphs, competitive, rank/GEO, GA4 and history
 ```
 
 Each practice follows the same format: **Why → How → Expected result → Avoid → Verify**,
@@ -207,7 +210,7 @@ light in context.
 
 ## The auditor
 
-`seo_audit.py` runs anywhere with Python 3.9+ — nothing to install.
+`seo_audit.py` runs with Python 3.9+ — nothing to install. It validates explicitly authorised origins (plus normal HTTP/HTTPS/www variants), HTTP(S) URLs and destination DNS. Follow cross-domain migrations or CDNs only using a user-authorised `--allow-origin https://new.example.com` (repeatable). Non-public DNS/IPs are blocked except explicit loopback development targets and, with `--allow-private`, the LAN or VPN origins you name (never cloud metadata addresses). Behind a proxy that resolves names itself, the address cannot be checked locally and the script says so. Compressed and decoded responses are capped at 5 MB by default; large sitemaps may need an authorised external sitemap tool. A scope exclusion is not proof that a URL is broken. `--render` runs JS in a disposable browser, loads files from any public host, and blocks private-network destinations (redirects included), navigation outside scope and methods other than GET/HEAD; it reports what it blocked, because the DOM may then be incomplete. This client-side guard is **not** a server-grade SSRF sandbox: use egress controls and avoid hostile/private-service environments.
 
 ```bash
 python3 seo_audit.py https://example.com --crawl 100 --output report.md --json report.json
@@ -231,7 +234,7 @@ python3 seo_audit.py https://example.com --crawl 30 --render --html report.html 
 | **Rendering** (`--render`) | Text, internal links, title, description, canonical, robots, H1 and JSON-LD that only exist after JavaScript; client-side redirects |
 
 Every finding cites the practice to read. Exit codes: `0` nothing at the `--fail-on`
-level, `1` findings at that level, `2` start URL unreachable, `3` the check itself failed —
+level, `1` findings at that level, `2` start URL (or any URL of `--urls`) unreachable, `3` the check itself failed —
 so CI can tell *"the site has problems"* from *"the check didn't run"*.
 
 > **What it does not do.** It reads HTML and HTTP, and executes JavaScript only with
@@ -270,7 +273,7 @@ share only the aggregated report.
 
 ## Slash commands
 
-With the plugin installed, four commands (markdown files in `plugins/seo-pro/commands/`) call the skill and the scripts:
+With the plugin installed, eleven commands (Markdown files in `plugins/seo-pro/commands/`) call the skill and the scripts:
 
 | Command | What it does |
 |---|---|
@@ -278,6 +281,34 @@ With the plugin installed, four commands (markdown files in `plugins/seo-pro/com
 | `/seo-pro:schema <url or page type>` | JSON-LD from what the page really contains; missing data stays as `TODO` markers, never invented |
 | `/seo-pro:clusters <keywords or file>` | `keyword_data.py`: dry run, volumes, SERPs, clusters by shared top-10 URLs |
 | `/seo-pro:brief <keyword>` | Content brief from the real top 10, related ideas and Search Console data when you have it; anything not measured is marked as an assumption |
+
+Logs can contain sensitive URLs and IPs. The log report omits impostor IPs and query values by default; `--include-sensitive` is only for authorised private incident analysis. Paths may still contain private data: review before sharing.
+
+## SEO intelligence (2.0 candidate)
+
+Run the new `seo_intelligence.py` commands from the script directory; see the full [intelligence playbook](plugins/seo-pro/skills/seo-pro/references/playbooks/intelligence.md) for precise exports, permission boundaries, examples and limitations.
+
+| Command | What it does |
+|---|---|
+| `opportunities` | GSC positions 4–20, peer CTR, possible URL/query overlap, declined and missing pairs |
+| `graph`, `content-review` | Sample link graph, source/destination/anchor candidates, optional lexical duplicates, intent and topic coverage |
+| `competitors`, `ranked-keywords`, `keyword-gap`, `backlinks-summary` | Real DataForSEO vendor samples, explicitly budgeted; not measured Google traffic or Google authority |
+| `rank-check` | Fixed keyword panel, market, device and depth; observed/absent-in-depth/unknown |
+| `geo-panel` | Fixed question panel, observed citation frequency and relative share; stale or missing responses are not new negatives |
+| `ga4`, `business` | Organic Search landing-page report and GSC path join for a verified single-host property |
+| `snapshot-save`, `snapshot-list`, `snapshot-compare` | Immutable, project-scoped SQLite history for audit, rank and GEO comparisons |
+
+```bash
+python seo_audit.py https://example.com --crawl 50 --content-signals --json crawl.json --output audit.md
+python seo_intelligence.py graph --audit crawl.json --out graph.json
+python seo_intelligence.py content-review --audit crawl.json --out content.json
+python seo_intelligence.py competitors --domain example.com --limit 20 --max-requests 1 --dry-run
+python seo_intelligence.py snapshot-save --db history.sqlite --project example --name baseline --kind audit --input crawl.json
+```
+
+All new outputs are JSON and new output paths refuse overwrite. Keep per-project reports and local SQLite private, outside Git. Content signals are opt-in and may disclose terms; they are not semantic embeddings or anonymisation. Paid commands require `--allow-paid` and follow the same spending rule as the keyword data. No requests, scheduling, external contact, publishing or production edits on its own. New optional GA4 token `GA4_ACCESS_TOKEN` must have analytics.readonly access.
+
+New slash commands: `/seo-pro:opportunities`, `/seo-pro:competitors`, `/seo-pro:links`, `/seo-pro:content-review`, `/seo-pro:monitor`, `/seo-pro:geo` and `/seo-pro:business`.
 
 ## Keyword data (DataForSEO)
 
@@ -296,7 +327,7 @@ Defaults are
 Spain and Spanish (`--location-code 2724 --language-code es`). Every request is billed by
 DataForSEO: the script prints the cost the API returns, `--max-keywords` (default 200) refuses
 longer lists instead of truncating them, and `--dry-run` shows the requests without credentials
-or cost.
+or cost. The skill goes ahead without asking up to 25 requests and $0.50 of reported cost per task, and asks once before going beyond that or any budget you set. `--max-requests` limits the invocation's requests; `--stop-after-cost` stops before the next request once the provider-reported cost reaches the threshold, but a single request can exceed it. Paid POSTs are never automatically retried after ambiguous network failures. CSV exports prefix text that could be interpreted as spreadsheet formulas; for exact keyword records use JSON. Do not upload private search terms or logs to providers without approval.
 
 ```bash
 export DATAFORSEO_LOGIN=...      # API credentials from app.dataforseo.com/api-access
