@@ -97,6 +97,10 @@ class ScopeError(ValueError):
     """An URL was excluded by the audit's network policy, not by the website."""
 
 
+class ResolveError(ScopeError):
+    """The name does not resolve: a real fault of the URL, not a policy decision."""
+
+
 def url_origin(url: str) -> tuple[str, str, int]:
     if any(ord(c) < 32 or ord(c) == 127 for c in url) or "\\" in url:
         raise ScopeError("unsafe character in URL")
@@ -119,7 +123,7 @@ def resolved_addresses(host: str, port: int):
     try:
         return {ipaddress.ip_address(a[4][0].split("%")[0]) for a in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
     except (OSError, ValueError):
-        raise ScopeError("could not validate destination DNS") from None
+        raise ResolveError(f"could not resolve {host}") from None
 
 
 def public_address(addr) -> bool:
@@ -163,6 +167,9 @@ class NetworkScope:
         self.origins.add((scheme, host, port))
         if private:
             self.private.add((scheme, host, port))
+            if variants and port == (443 if scheme == "https" else 80):  # http -> https on the same host
+                self.private.update({("http", host, 80), ("https", host, 443)})
+                self.origins.update({("http", host, 80), ("https", host, 443)})
         if _is_local(host):
             self.local.add((scheme, host, port))
             return
@@ -196,6 +203,16 @@ class NetworkScope:
                 raise ScopeError("loopback, link-local or special address blocked")
         elif not addresses or not all(public_address(a) for a in addresses):
             raise ScopeError("non-public destination blocked; for your own private network use --allow-private")
+        return origin
+
+    def check_resource(self, url: str):
+        """A file the page loads (script, style, frame): any public host will do, as in a real browser."""
+        origin = url_origin(url)
+        if origin in self.origins:
+            return self.check(url)
+        addresses = resolved_addresses(origin[1], origin[2])
+        if not addresses or not all(public_address(a) for a in addresses):
+            raise ScopeError("non-public destination blocked")
         return origin
 
 
@@ -235,6 +252,8 @@ def fetch(url: str, ua: str, timeout: float, method: str = "GET", extra_headers:
         host = origin[1]
         if method not in ("GET", "HEAD"):
             raise ScopeError("audit only permits GET/HEAD")
+    except ResolveError as e:
+        return Response(url, 0, {}, b"", time.monotonic() - t0, error=str(e))
     except ScopeError as e:
         return Response(url, 0, {}, b"", time.monotonic() - t0, error=f"scope: {e}")
     opener = _OPENER_DIRECT if _is_local(host) or origin in scope.private else _OPENER_PROXY
@@ -510,24 +529,48 @@ class Renderer:
                                               service_workers="block", accept_downloads=False)
         self.scope = scope or NetworkScope()
         self.blocked = 0
+        self.blocked_origins: Counter = Counter()
         self._ctx.route("**/*", self._route)
         if hasattr(self._ctx, "route_web_socket"):
             self._ctx.route_web_socket("**/*", lambda ws: ws.close())
 
     def _route(self, route):
+        """Fetch every request here, hop by hop: Chromium would follow redirects without asking again."""
+        req = route.request
         try:
-            if route.request.method not in ("GET", "HEAD"):
-                raise ScopeError("non-read request")
-            self.scope.check(route.request.url)
-        except ScopeError:
-            self.blocked += 1
+            if req.method not in ("GET", "HEAD"):
+                self.blocked += 1
+                return route.abort()
+            if req.resource_type in ("media", "eventsource"):  # endless streams; they don't change the DOM
+                return route.abort()
+            main_page = req.is_navigation_request() and req.frame.parent_frame is None
+            check = self.scope.check if main_page else self.scope.check_resource
+            current = req.url
+            for _ in range(11):
+                try:
+                    check(current)
+                except ResolveError:
+                    return route.abort()  # it would fail in any browser too
+                except ScopeError:
+                    self.blocked += 1
+                    self.blocked_origins["{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(current))] += 1
+                    return route.abort()
+                resp = route.fetch(url=current, max_redirects=0, timeout=self.timeout_ms)
+                loc = resp.headers.get("location")
+                if resp.status not in (301, 302, 303, 307, 308) or not loc:
+                    return route.fulfill(response=resp)
+                current = urllib.parse.urljoin(current, loc)
             route.abort()
-            return
-        route.continue_()
+        except Exception:  # the page closed or the resource failed: same as a failed load
+            try:
+                route.abort()
+            except Exception:
+                pass
 
     def render(self, url: str) -> tuple[str, str]:
         self.scope.check(url)
         self.blocked = 0
+        self.blocked_origins.clear()
         page = self._ctx.new_page()
         try:
             try:
@@ -868,7 +911,10 @@ class Audit:
                         depth=depth, elapsed_ms=int(r.elapsed * 1000))
         self.pages[url] = pr
         if r.error:
-            if r.error.startswith("scope:"):
+            if r.error.startswith("scope:") and depth == 0 and len(chain) > 1:
+                self.add("warning", "9, 23", "The URL redirects outside the audited site, so its destination was NOT audited: "
+                         "audit that URL, or add --allow-origin if it is yours", url, " → ".join(f"{u} [{st}]" for u, st in chain))
+            elif r.error.startswith("scope:"):
                 self.add("info", "9", "Page not fetched (outside allowed network scope)", url, r.error)
             else:
                 self.add("critical", "9, 131", "Page could not be fetched", url, r.error)
@@ -1112,9 +1158,13 @@ class Audit:
         except Exception as e:
             self.add("info", "127", "Could not render the page in headless Chromium", url, f"{type(e).__name__}: {e}")
             return
-        if getattr(self.renderer, "blocked", 0):
-            self.add("info", "127", "Render blocked out-of-scope or non-read network requests; comparison may be incomplete", url,
-                     f"{self.renderer.blocked} request(s) blocked")
+        blocked, origins = self.renderer.blocked, self.renderer.blocked_origins
+        if origins:
+            self.add("warning", "127", "The render blocked non-public or out-of-scope destinations the page needs: the comparison "
+                     "is incomplete (if they are yours, add --allow-origin)", url, ", ".join(f"{o} ({n})" for o, n in origins.most_common(10)))
+        if blocked > sum(origins.values()):
+            self.add("info", "127", "The render does not send POST or other write requests; content loaded that way is missing "
+                     "from the comparison", url, f"{blocked - sum(origins.values())} request(s) blocked")
         p_r = PageParser()
         try:
             p_r.feed(rendered_html)
@@ -1167,7 +1217,7 @@ class Audit:
                      "other consumers can't; prefer server-side JSON-LD", url, ", ".join(js_types))
             diff["jsonld_only_after_js"] = js_types
         summary = {"served_words": raw["words"], "rendered_words": ren["words"], "served_links": len(raw["links"]),
-                   "rendered_links": len(ren["links"]), "differences": diff}
+                   "rendered_links": len(ren["links"]), "differences": diff, "blocked_requests": blocked}
         if pr is not None:
             pr.rendered = summary
         self.site.setdefault("render", {})[url] = summary
@@ -1426,7 +1476,6 @@ def norm_strict(u: str) -> str:
 
 
 def norm(u: str) -> str:
-    s = urllib.parse.urlsplit(u)
     # A trailing slash can be a different resource. Do not silently deduplicate it.
     return norm_strict(u)
 
@@ -1486,8 +1535,8 @@ def robots_directives(parser, xrobots: str, agents: tuple[str, ...]) -> set[str]
     names = {"robots", *agents}
     tokens = set()
     def add(value):
-        value = re.sub(r"\b(max-snippet|max-image-preview|max-video-preview)\s*:\s*[^,\s]+", "", value.lower())
-        tokens.update(re.findall(r"(?:^|[\s,])([a-z][a-z-]*)(?=[\s,]|$)", value))
+        value = re.sub(r"\b(max-snippet|max-image-preview|max-video-preview)\s*:\s*[^,;\s]+", "", value.lower())
+        tokens.update(re.findall(r"(?:^|[\s,;])([a-z][a-z-]*)(?=[\s,;]|$)", value))
     for m in parser.metas:
         if m.get("name", "").lower() in names:
             add(m.get("content", ""))
@@ -1596,14 +1645,20 @@ def _first_num(s: str) -> int:
 def md_text(value) -> str:
     """Untrusted evidence remains literal text even in Markdown engines permitting raw HTML."""
     text = str(value).replace("\r", " ").replace("\n", " ")
-    text = htmllib.escape(text, quote=False)
-    return re.sub(r"([\\`*_[\]{}|])", r"\\\1", text)
+    # Only what can become markup or break a table: the report is read as plain text too, and & or _ appear in URLs.
+    text = text.replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"([\\`[\]|])", r"\\\1", text)
+
+
+def md_url(value) -> str:
+    """A URL that can be copied from the report as is: percent-encode the few unsafe characters."""
+    return "".join(f"%{ord(c):02X}" if c in "|<>`\\ \r\n" else c for c in str(value)).replace("](", "]%28")
 
 
 def render_markdown(audit: Audit, start: str) -> str:
     f = sorted(audit.findings, key=lambda x: (SEVERITY_ORDER[x.severity], _first_num(x.practices)))
     counts = Counter(x.severity for x in f)
-    lines = [f"# SEO audit — {md_text(start)}", "",
+    lines = [f"# SEO audit — {md_url(start)}", "",
              f"_Generated {time.strftime('%Y-%m-%d %H:%M')} by seo_audit.py {__version__} (seo-pro) · pages analysed: {len(audit.pages)}_", "",
              "| Severity | Count |", "|---|---|"]
     for s in ("critical", "warning", "info"):
@@ -1616,7 +1671,7 @@ def render_markdown(audit: Audit, start: str) -> str:
         lines += [f"## {SEV_LABEL[s]}", "", "| Practice | Finding | URL | Evidence |", "|---|---|---|---|"]
         for x in items:
             ev = md_text(x.evidence)
-            lines.append(f"| {md_text(x.practices)} | {md_text(x.message)} | {md_text(x.url)} | {ev} |")
+            lines.append(f"| {md_text(x.practices)} | {md_text(x.message)} | {md_url(x.url)} | {ev} |")
         lines.append("")
     rb = audit.site.get("robots", {})
     if rb.get("bots"):
@@ -1632,7 +1687,7 @@ def render_markdown(audit: Audit, start: str) -> str:
             lines.append(f"- BWT verification: msvalidate.01 {'yes' if bv['msvalidate.01'] else 'no'} · BingSiteAuth.xml {'yes' if bv['BingSiteAuth.xml'] else 'no'}")
         if audit.site.get("indexnow"):
             ix = audit.site["indexnow"]
-            lines.append(f"- IndexNow key file: {md_text(ix['key_file'])} → {'valid' if ix['valid'] else 'INVALID'}")
+            lines.append(f"- IndexNow key file: {md_url(ix['key_file'])} → {'valid' if ix['valid'] else 'INVALID'}")
         if rb.get("crawl_delay"):
             lines.append(f"- crawl-delay: {md_text(rb['crawl_delay'])}")
         lines += ["", "_See references/engines/bing.md for B-practices._", ""]
@@ -1644,7 +1699,7 @@ def render_markdown(audit: Audit, start: str) -> str:
         bad = [x for x in rm["results"] if x["problems"]]
         if bad:
             lines += ["| Old URL | Expected | First | Hops | Final | Status | Problems |", "|---|---|---|---|---|---|---|"]
-            lines += ["| " + " | ".join(md_text(x[k]) for k in ('old', 'expected', 'first', 'hops', 'final', 'final_status', 'problems')) + " |"
+            lines += ["| " + " | ".join((md_url if k in ("old", "expected", "final") else md_text)(x[k]) for k in ('old', 'expected', 'first', 'hops', 'final', 'final_status', 'problems')) + " |"
                       for x in bad[:100]]
             lines.append("")
         lines += ["_Rules: permanent single-hop 301/308 to an equivalent destination that returns 200; 404/410 for retired "
@@ -1658,7 +1713,7 @@ def render_markdown(audit: Audit, start: str) -> str:
                   "(practice 20, `verticals/ecommerce.md` E5)._", ""]
     sm = audit.site.get("sitemap")
     if sm:
-        lines += ["## Sitemap", "", f"- Files: {md_text(', '.join(sm['files']))}", f"- URLs listed: {sm['url_count']}", ""]
+        lines += ["## Sitemap", "", f"- Files: {', '.join(md_url(x) for x in sm['files'])}", f"- URLs listed: {sm['url_count']}", ""]
     if audit.site.get("cache"):
         c = audit.site["cache"]
         lines += ["## Caching and CDN", "", f"- CDN/server: {md_text(c.get('cdn') or 'unknown')}",
@@ -1670,7 +1725,7 @@ def render_markdown(audit: Audit, start: str) -> str:
     for p in sorted(audit.pages.values(), key=lambda x: (x.depth, x.url)):
         t = (p.title[:60] + "…") if len(p.title) > 60 else p.title
         h1 = (p.h1[0][:40] if p.h1 else "—").replace("|", "/")
-        lines.append(f"| {md_text(p.url)} | {md_text(p.status)} | {p.depth} | {p.elapsed_ms} | {p.words} | {md_text(t)} | {md_text(h1)} | "
+        lines.append(f"| {md_url(p.url)} | {md_text(p.status)} | {p.depth} | {p.elapsed_ms} | {p.words} | {md_text(t)} | {md_text(h1)} | "
                      f"{'yes' if p.noindex else ''} | {md_text(', '.join(sorted(set(p.jsonld_types)))[:60])} |")
     rd = audit.site.get("render")
     if rd:
@@ -1678,7 +1733,9 @@ def render_markdown(audit: Audit, start: str) -> str:
                   "|---|---|---|---|"]
         for u, s in rd.items():
             d = ", ".join(s["differences"]) or "none"
-            lines.append(f"| {md_text(u)} | {s['served_words']} → {s['rendered_words']} | {s['served_links']} → {s['rendered_links']} | {md_text(d)} |")
+            if s.get("blocked_requests"):
+                d += f" (incomplete: {s['blocked_requests']} request(s) blocked)"
+            lines.append(f"| {md_url(u)} | {s['served_words']} → {s['rendered_words']} | {s['served_links']} → {s['rendered_links']} | {md_text(d)} |")
         lines += ["", "_Rendered in headless Chromium with a mobile viewport. What only exists after JavaScript is invisible to "
                   "crawlers that don't render (most AI agents) and delayed for Google (practices 25, 127)._", ""]
     js_note = ("JavaScript was rendered for comparison (--render)" if rd else
@@ -1781,7 +1838,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Technical SEO audit (seo-pro skill by blackwings.dev)")
     ap.add_argument("url", nargs="?", help="Start URL (e.g. https://example.com)")
     ap.add_argument("--allow-origin", action="append", default=[], help="Additional explicitly authorized HTTP(S) origin (e.g. migrated host or CDN); repeatable")
-    ap.add_argument("--allow-private", action="store_true", help="Let the start URL and --allow-origin origins resolve to your own private network (LAN, VPN); never cloud metadata addresses")
+    ap.add_argument("--allow-private", action="store_true", help="Let the start URL, --urls and --allow-origin origins resolve to your own private network (LAN, VPN); never cloud metadata addresses")
     ap.add_argument("--crawl", type=int, default=0, help="Crawl up to N internal pages (0 = start URL only)")
     ap.add_argument("--delay", type=float, default=0.5, help="Seconds to wait between crawled pages (default 0.5; be polite)")
     ap.add_argument("--urls", help="File with one URL per line to audit without crawling (alert mode)")
@@ -1835,9 +1892,16 @@ def _run_site(audit: Audit, args) -> int:
             urls = [l.strip() for l in fh if l.strip() and not l.lstrip().startswith("#")]
         if not urls:
             raise ValueError("URL list is empty")
-        for u in urls:
-            audit.scope.authorize(u)
         failed_targets = False
+        for u in list(urls):
+            try:
+                audit.scope.authorize(u, private=args.allow_private)
+            except ScopeError as e:  # one bad line must not stop the rest
+                audit.add("critical", "9, 131", "Not a valid URL in the list", u, e)
+                failed_targets = True
+                urls.remove(u)
+        if not urls:
+            raise ValueError("no valid URL in the list")
         for i, u in enumerate(urls):
             page = audit.audit_page(u, 0, deep_checks=(i == 0))
             failed_targets |= page is None or isinstance(page.status, str)

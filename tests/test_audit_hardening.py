@@ -80,7 +80,8 @@ class ScopeTests(unittest.TestCase):
         renderer = object.__new__(sa.Renderer)
         renderer.scope = sa.NetworkScope()
         renderer.scope.authorize("http://127.0.0.1:8123/")
-        renderer.blocked = 0
+        renderer.blocked, renderer.blocked_origins = 0, sa.Counter()
+        renderer.timeout_ms = 1000
         from unittest.mock import Mock
         for method, url, allowed in [
             ("GET", "http://127.0.0.1:8123/app", True),
@@ -89,10 +90,85 @@ class ScopeTests(unittest.TestCase):
         ]:
             route = Mock()
             route.request.method, route.request.url = method, url
+            route.request.is_navigation_request.return_value = False
+            route.fetch.return_value.status, route.fetch.return_value.headers = 200, {}
             renderer._route(route)
-            self.assertEqual(route.continue_.called, allowed)
+            self.assertEqual(route.fulfill.called, allowed)
             self.assertEqual(route.abort.called, not allowed)
         self.assertEqual(renderer.blocked, 2)
+
+    def test_renderer_loads_public_cdn_and_checks_each_redirect_hop(self):
+        from unittest.mock import Mock
+        renderer = object.__new__(sa.Renderer)
+        renderer.scope, renderer.timeout_ms = sa.NetworkScope(), 1000
+        renderer.scope.authorize("https://example.com/")
+        renderer.blocked, renderer.blocked_origins = 0, sa.Counter()
+        def addresses(host, _port):
+            return {ipaddress.ip_address("169.254.169.254" if host == "evil.example" else "93.184.216.34")}
+        def run(url, navigation=False, location=None):
+            route = Mock()
+            route.request.method, route.request.url, route.request.resource_type = "GET", url, "script"
+            route.request.is_navigation_request.return_value = navigation
+            route.request.frame.parent_frame = None
+            route.fetch.return_value.status = 302 if location else 200
+            route.fetch.return_value.headers = {"location": location} if location else {}
+            renderer._route(route)
+            return route
+        with patch.object(sa, "resolved_addresses", side_effect=addresses):
+            self.assertTrue(run("https://cdn.example/app.js").fulfill.called)
+            self.assertFalse(run("https://cdn.example/", navigation=True).fetch.called)
+            route = run("https://example.com/r", location="http://evil.example/latest")
+        self.assertEqual(route.fetch.call_count, 1)
+        self.assertFalse(route.fulfill.called)
+        self.assertIn("http://evil.example", renderer.blocked_origins)
+
+    @unittest.skipUnless(os.environ.get("SEO_PRO_TEST_RENDER"), "set SEO_PRO_TEST_RENDER=1 (needs Playwright)")
+    def test_real_render_cannot_be_redirected_to_a_private_service(self):
+        hits = []
+        class Internal(BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200); self.send_header("Access-Control-Allow-Origin", "*"); self.end_headers()
+                self.wfile.write(b"SECRET")
+        internal = self.server(Internal)
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_GET(self):
+                if self.path == "/r":
+                    self.send_response(302); self.send_header("Location", internal + "/x"); self.end_headers(); return
+                if self.path == "/ok":
+                    self.send_response(302); self.send_header("Location", "/app.js"); self.end_headers(); return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript" if self.path == "/app.js" else "text/html"); self.end_headers()
+                self.wfile.write(b"document.body.append('HYDRATED')" if self.path == "/app.js" else
+                                 b"<body><script src=/ok></script><script>fetch('/r').then(r=>r.text()).then(t=>document.title=t)</script></body>")
+        site = self.server(Site)
+        scope = sa.NetworkScope()
+        scope.authorize(site + "/")
+        renderer = sa.Renderer(sa.UA_DEFAULT, 5, 300, scope=scope)
+        self.addCleanup(renderer.close)
+        html, _ = renderer.render(site + "/")
+        self.assertIn("HYDRATED", html)
+        self.assertNotIn("SECRET", html)
+        self.assertEqual(hits, [])
+        self.assertIn(internal, renderer.blocked_origins)
+
+    def test_unresolvable_name_is_a_real_failure_not_a_scope_exclusion(self):
+        audit = sa.Audit(sa.UA_DEFAULT, 1)
+        audit.scope.authorize("https://example.com/")
+        with patch.object(sa.socket, "getaddrinfo", side_effect=OSError("no such host")), \
+             patch.object(sa, "uses_proxy", return_value=False):
+            audit.audit_page("https://example.com/")
+        self.assertEqual([f.severity for f in audit.findings], ["critical"])
+
+    def test_api_error_keeps_reason_without_secrets(self):
+        raw = json.dumps({"error": {"message": "No permission for\nkey SECRET-KEY-1 and tok-123456"}}).encode()
+        out = sd._error_detail(raw, "https://api.example/x?key=SECRET-KEY-1", {"Authorization": "Bearer tok-123456"})
+        self.assertIn("No permission for key", out)
+        self.assertNotIn("SECRET-KEY-1", out)
+        self.assertNotIn("tok-123456", out)
+        self.assertEqual(sd._error_detail(b"<html>oops</html>", "https://api.example/", {}), "")
 
     def test_api_redirect_does_not_forward_authorisation(self):
         hits = []
@@ -242,6 +318,9 @@ class AccuracyTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;bad", md)
         self.assertNotIn("<script>bad", html)
         self.assertIn(r"\[link\]", md)
+        self.assertEqual(sa.md_url("https://ex.com/mi_pagina?a=1&b=2"), "https://ex.com/mi_pagina?a=1&b=2")
+        self.assertEqual(sa.md_url("https://ex.com/a|b<i>"), "https://ex.com/a%7Cb%3Ci%3E")
+        self.assertEqual(cl.md_literal("/mi_pagina?a=1&b=2"), "/mi_pagina?a=1&b=2")
 
     def test_migration_merge_counts_after_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -297,7 +376,7 @@ class BudgetAndPrivacyTests(unittest.TestCase):
         req.assert_not_called()
 
     def test_log_query_values_and_impostor_ips_redacted(self):
-        self.assertEqual(cl.display_path("/product?token=synthetic-secret&page=2"), "/product?token=REDACTED&page=REDACTED")
+        self.assertEqual(cl.display_path("/product?token=synthetic-secret&page=2"), "/product?token=REDACTED&page=2")
         self.assertEqual(cl.display_path("/a?x=1", True), "/a?x=1")
         a = cl.Analysis()
         a.impostor_ips[("203.0.113.9", "Googlebot")] = 2

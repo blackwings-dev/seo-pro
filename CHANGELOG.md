@@ -4,9 +4,12 @@
 
 - Condensed skill entrypoint with explicit audit, strategy and implementation boundaries; all core and specialised references retained.
 - Auditor 1.6.0: authorised origin scope, DNS preflight, bounded decompression and redirect errors, agent-specific robots directives and partial robots coverage; optional renderer network guard. Guard is not a full SSRF sandbox.
-- Search data 1.2.0: no API redirects, bounded response bodies, redacted errors, spreadsheet-safe CSV, many-to-one migration comparisons counting each destination once.
+- Search data 1.2.0: no API redirects, bounded response bodies, spreadsheet-safe CSV, many-to-one migration comparisons counting each destination once.
 - Keyword data 1.2.0: no automatic paid POST retries, explicit request cap and optional post-response cost threshold, paid workflow approval.
 - `robots.txt`: a site-wide `Disallow: /` with exceptions is reported as "mostly blocked" and stays critical for Google, Bing and AI search agents; ordinary exclusions such as `/api/` count as "allowed".
+- Changed behaviour: a start URL that redirects to another domain is no longer followed there; the report says so (audit the new URL or add `--allow-origin`). URLs that differ only in the trailing slash count as two pages. Out-of-scope is told apart from a name that does not resolve, which stays critical.
+- `--render` checks every redirect hop, so a page cannot reach your private network through one; public CDNs still load.
+- API errors keep the provider's short message, without keys or query values.
 - Works behind proxies that resolve DNS themselves; `--allow-private` audits your own LAN or VPN sites.
 - Spending rule: up to 25 requests and $0.50 per task without asking, one question beyond that.
 - Crawl logs 1.1.0: default query-value and impostor-IP redaction; failed DNS lookup remains unverified. Added regression tests and clarified CLI/CSV constraints.

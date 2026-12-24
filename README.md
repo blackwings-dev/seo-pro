@@ -207,7 +207,7 @@ light in context.
 
 ## The auditor
 
-`seo_audit.py` runs with Python 3.9+ — nothing to install. It validates explicitly authorised origins (plus normal HTTP/HTTPS/www variants), HTTP(S) URLs and destination DNS. Follow cross-domain migrations or CDNs only using a user-authorised `--allow-origin https://new.example.com` (repeatable). Non-public DNS/IPs are blocked except explicit loopback development targets and, with `--allow-private`, the LAN or VPN origins you name (never cloud metadata addresses). Behind a proxy that resolves names itself, the address cannot be checked locally and the script says so. Compressed and decoded responses are capped at 5 MB by default; large sitemaps may need an authorised external sitemap tool. A scope exclusion is not proof that a URL is broken. `--render` runs JS in a disposable browser, blocks requests outside scope and methods other than GET/HEAD in the route handler; it may produce an incomplete DOM. This client-side guard is **not** a server-grade SSRF sandbox: use egress controls and avoid hostile/private-service environments.
+`seo_audit.py` runs with Python 3.9+ — nothing to install. It validates explicitly authorised origins (plus normal HTTP/HTTPS/www variants), HTTP(S) URLs and destination DNS. Follow cross-domain migrations or CDNs only using a user-authorised `--allow-origin https://new.example.com` (repeatable). Non-public DNS/IPs are blocked except explicit loopback development targets and, with `--allow-private`, the LAN or VPN origins you name (never cloud metadata addresses). Behind a proxy that resolves names itself, the address cannot be checked locally and the script says so. Compressed and decoded responses are capped at 5 MB by default; large sitemaps may need an authorised external sitemap tool. A scope exclusion is not proof that a URL is broken. `--render` runs JS in a disposable browser, loads files from any public host, and blocks private-network destinations (redirects included), navigation outside scope and methods other than GET/HEAD; it reports what it blocked, because the DOM may then be incomplete. This client-side guard is **not** a server-grade SSRF sandbox: use egress controls and avoid hostile/private-service environments.
 
 ```bash
 python3 seo_audit.py https://example.com --crawl 100 --output report.md --json report.json
@@ -231,7 +231,7 @@ python3 seo_audit.py https://example.com --crawl 30 --render --html report.html 
 | **Rendering** (`--render`) | Text, internal links, title, description, canonical, robots, H1 and JSON-LD that only exist after JavaScript; client-side redirects |
 
 Every finding cites the practice to read. Exit codes: `0` nothing at the `--fail-on`
-level, `1` findings at that level, `2` start URL unreachable, `3` the check itself failed —
+level, `1` findings at that level, `2` start URL (or any URL of `--urls`) unreachable, `3` the check itself failed —
 so CI can tell *"the site has problems"* from *"the check didn't run"*.
 
 > **What it does not do.** It reads HTML and HTTP, and executes JavaScript only with

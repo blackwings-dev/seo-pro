@@ -69,6 +69,10 @@ class ApiError(RuntimeError):
     pass
 
 
+class NotSentError(ApiError):
+    """Refused locally: nothing left this machine, so nothing can have been billed."""
+
+
 class _NoApiRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Even a redirect from the intended provider must never forward an API secret.
@@ -82,17 +86,42 @@ _API_MAX_BYTES = 16 * 1024 * 1024
 def _safe_api_url(url: str) -> str:
     """Only print authority/path; never include query values or credentials in API errors."""
     p = urllib.parse.urlsplit(url)
-    return f"{p.scheme}://{p.hostname or 'invalid'}{p.path}"
+    return f"{p.scheme}://{p.netloc.rpartition('@')[2] or 'invalid'}{p.path}"
+
+
+def provider_message(text, secrets=()) -> str:
+    """The provider's own explanation, short and on one line, without anything we sent as a secret or query value."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(text or "")).split())
+    for s in sorted({x for x in secrets if x and len(x) >= 6}, key=len, reverse=True):
+        text = text.replace(s, "[redacted]")
+    return f' (provider says: "{text[:200]}")' if text else ""
+
+
+def _error_detail(raw: bytes, url: str, headers: dict) -> str:
+    """Only the documented message field of a JSON error; HTML or free-form bodies are never shown."""
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    err = data.get("error")
+    msg = err.get("message") if isinstance(err, dict) else data.get("Message") or data.get("status_message")
+    secrets = [v for _k, v in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query)]
+    for k, v in headers.items():
+        if k.lower() not in ("accept", "user-agent", "content-type"):
+            secrets += [v, v.split(" ")[-1]]
+    return provider_message(msg, secrets) if isinstance(msg, str) else ""
 
 
 def _request(url: str, method: str = "GET", body: dict | None = None, headers: dict | None = None,
              retries: int = 3, timeout: float = 60) -> dict:
     p = urllib.parse.urlsplit(url)
     if p.username is not None or p.password is not None or not p.hostname:
-        raise ApiError("Invalid API destination")
+        raise NotSentError("Invalid API destination")
     # Local loopback is supported only for explicit offline test mocks. Real APIs require HTTPS.
     if p.scheme != "https" and not (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1", "::1")):
-        raise ApiError("API destination must use HTTPS (except explicit loopback test fixtures)")
+        raise NotSentError("API destination must use HTTPS (except explicit loopback test fixtures)")
     if retries < 1:
         raise ApiError("retries must be at least one")
     label = _safe_api_url(url)
@@ -117,12 +146,15 @@ def _request(url: str, method: str = "GET", body: dict | None = None, headers: d
             except json.JSONDecodeError:
                 raise ApiError(f"Non-JSON response from {label}") from None
         except urllib.error.HTTPError as e:
-            # Provider bodies may echo secrets, private queries or prompt injections: keep only status.
+            try:
+                detail = _error_detail(e.read(65536), url, hdrs)
+            except Exception:
+                detail = ""
             e.close()
             if e.code in (429, 500, 503) and attempt < retries - 1:
                 time.sleep(2 ** attempt * 2)
                 continue
-            raise ApiError(f"HTTP {e.code} for {label}") from None
+            raise ApiError(f"HTTP {e.code} for {label}{detail}") from None
         except urllib.error.URLError as e:
             if attempt < retries - 1:
                 time.sleep(2 ** attempt)

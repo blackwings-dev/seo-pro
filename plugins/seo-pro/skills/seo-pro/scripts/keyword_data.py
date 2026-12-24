@@ -156,6 +156,9 @@ class Meter:
         try:
             data = _sd._request(DFS_BASE + endpoint, "POST", [task], auth, retries=1,
                                 timeout=300 if task.get("resolve_goto_urls") else 60)
+        except _sd.NotSentError:
+            self.requests -= 1
+            raise
         except ApiError as e:
             self.summary()
             raise ApiError(f"{e}; request may have been billed, check provider before retrying") from None
@@ -165,13 +168,13 @@ class Meter:
             self.total += cost
             print(f"[{label}] cost: ${cost:.4f}", file=sys.stderr)
         if data.get("status_code") not in (None, 20000):
-            raise ApiError(f"DataForSEO status {data.get('status_code')}")
+            raise ApiError(f"DataForSEO status {data.get('status_code')}{_sd.provider_message(data.get('status_message'), auth.values())}")
         if self.stop_after_cost is not None and not known_cost:
             raise ApiError("Provider did not report a cost; budget cannot be tracked, stopping")
         tasks = data.get("tasks") or []
         for t in tasks:
             if t.get("status_code") != 20000:
-                raise ApiError(f"DataForSEO task status {t.get('status_code')}")
+                raise ApiError(f"DataForSEO task status {t.get('status_code')}{_sd.provider_message(t.get('status_message'), auth.values())}")
         return tasks
 
     def summary(self):
@@ -406,7 +409,10 @@ def _load_volumes(path: str) -> dict[str, float]:
     with open(path, encoding="utf-8-sig", newline="") as fh:
         for r in csv.DictReader(fh):
             try:
-                vols[(r.get("keyword") or "").lower()] = float(r.get("search_volume") or "")
+                kw = r.get("keyword") or ""
+                if kw.startswith("'") and _sd._safe_cell(kw[1:]) == kw:  # undo our own spreadsheet guard
+                    kw = kw[1:]
+                vols[kw.lower()] = float(r.get("search_volume") or "")
             except ValueError:
                 continue
     return vols

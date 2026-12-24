@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import argparse
 import gzip
-import html as htmllib
 import ipaddress
 import json
 import os
@@ -349,7 +348,10 @@ class Verifier:
                 return False
             forward = {ai[4][0] for ai in socket.getaddrinfo(host, None)}
             return ip in forward
-        except (socket.herror, socket.gaierror, OSError):
+        except socket.herror as e:
+            # The resolver answered that the address has no name (HOST_NOT_FOUND, NO_DATA; 11004 on Windows).
+            return False if e.errno in (1, 4, 11004) else None
+        except OSError:
             return None  # failed lookup is not evidence that the source is an impostor
         finally:
             socket.setdefaulttimeout(old)
@@ -470,13 +472,17 @@ def _pct(n, d) -> str:
     return f"{(100 * n / d):.1f}%" if d else "—"
 
 
+PAGING = ("page", "p", "pg", "paged", "pagina", "offset", "start")  # plain page numbers are not private
+
+
 def display_path(path: str, sensitive: bool = False) -> str:
     """Remove query values by default; paths themselves may still contain private data."""
     if sensitive or "?" not in path:
         return path
     base, query = path.split("?", 1)
-    names = [name for name, _ in urllib.parse.parse_qsl(query, keep_blank_values=True)]
-    return base + ("?" + "&".join(urllib.parse.quote(name, safe="") + "=REDACTED" for name in names) if names else "")
+    shown = [urllib.parse.quote(name, safe="") + "=" + (value if name.lower() in PAGING and re.fullmatch(r"[0-9]{1,5}", value) else "REDACTED")
+             for name, value in urllib.parse.parse_qsl(query, keep_blank_values=True)]
+    return base + ("?" + "&".join(shown) if shown else "")
 
 
 def display_urls(urls, sensitive=False):
@@ -487,8 +493,9 @@ def display_urls(urls, sensitive=False):
 
 
 def md_literal(value) -> str:
-    text = htmllib.escape(str(value).replace("\n", " ").replace("\r", " "), quote=False)
-    return re.sub(r"([\\`*_[\]{}|])", r"\\\1", text)
+    # Only what can become markup or break a table; & and _ stay readable because paths are copied from here.
+    text = str(value).replace("\n", " ").replace("\r", " ").replace("<", "&lt;").replace(">", "&gt;")
+    return re.sub(r"([\\`|]|\](?=\())", r"\\\1", text)
 
 
 def render_markdown(a: Analysis, verifier: Verifier, files: list, sitemap_urls: Optional[set], sensitive=False) -> str:
