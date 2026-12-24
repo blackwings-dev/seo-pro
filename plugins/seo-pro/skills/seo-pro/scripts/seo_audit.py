@@ -567,6 +567,16 @@ class Renderer:
                 if resp.status not in (301, 302, 303, 307, 308) or not loc:
                     return route.fulfill(response=resp)
                 current = urllib.parse.urljoin(current, loc)
+                if main_page:
+                    # The page itself must know its real address, so the browser is sent there with a
+                    # new navigation, which comes back through this same check.
+                    self.scope.check(current)
+                    return route.fulfill(status=200, content_type="text/html", body="<script>location.replace("
+                                         + json.dumps(current).replace("<", "\\u003c") + ")</script>")
+            route.abort()
+        except ScopeError:
+            self.blocked += 1
+            self.blocked_origins["{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(current))] += 1
             route.abort()
         except Exception:  # the page closed or the resource failed: same as a failed load
             try:

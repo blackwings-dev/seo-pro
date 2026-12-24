@@ -171,6 +171,35 @@ class IntelligenceTest(unittest.TestCase):
         with patch.object(si.kd,"DFS_BASE","https://example.org/v3"),patch.object(si.kd.Meter,"post",side_effect=AssertionError("paid request")):
             self.run_cmd("competitors","--domain","own.com","--allow-paid",expected=2)
 
+    def test_paid_partial_result_is_saved_and_out_checked_first(self):
+        kws=self.root/"k.txt"; kws.write_text("aaa\nbbb\nccc\n",encoding="utf-8")
+        def answer(_self,_endpoint,task,_label):
+            if task["keyword"]=="bbb":
+                raise si.sd.ApiError("task status 40501")
+            return [{"result":[{"items":[{"type":"organic","rank_group":1,"url":"https://own.com/","domain":"own.com"}]}]}]
+        args=("rank-check","--keywords-file",str(kws),"--domain","own.com","--allow-paid","--pause","0")
+        with patch.object(si.kd,"DFS_BASE","https://api.dataforseo.com/v3"),patch.object(si.kd.Meter,"post",answer):
+            out=self.root/"rank.json"
+            self.run_cmd(*args,"--out",str(out),expected=2)
+            data=json.loads(out.read_text(encoding="utf-8"))
+            self.assertTrue(data["partial"])
+            self.assertEqual([r["keyword"] for r in data["rows"]],["aaa"])
+            self.assertEqual([r["keyword"] for r in data["pending"]],["bbb","ccc"])
+        with patch.object(si.kd,"DFS_BASE","https://api.dataforseo.com/v3"),patch.object(si.kd.Meter,"post",side_effect=AssertionError("paid")):
+            _,err=self.run_cmd(*args,"--out",str(self.root/"missing"/"r.json"),expected=2)
+            self.assertIn("nothing was requested",err)
+
+    def test_graph_link_through_redirect_counts_for_final_page(self):
+        old=page("/old"); old.update(final_url="https://example.com/a",canonical="https://example.com/a",html_parsed=False,title="",words=0)
+        b=page("/b",links=[("https://example.com/old","x","")])
+        r=si.graph(audit(page("/a"),old,b))
+        self.assertEqual({n["url"]:n["inlinks"] for n in r["nodes"]}["https://example.com/a"],1)
+        self.assertEqual(r["links_via_redirect"],1)
+        self.assertFalse([x for x in r["recommendations"] if x["source"].endswith("/b")])
+
+    def test_spreadsheet_guard_undone_in_queries(self):
+        self.assertEqual(list(si.aggregate_gsc([record("/a","'@brand")],("query",))),[("@brand",)])
+
     def test_competitors_skip_own_domain(self):
         tasks=[{"result":[{"items":[{"domain":"www.own.com","intersections":9},{"domain":"rival.com","intersections":3}]}]}]
         self.assertEqual([r["domain"] for r in si.labs_records("competitors",tasks,{"target":"own.com"})],["rival.com"])

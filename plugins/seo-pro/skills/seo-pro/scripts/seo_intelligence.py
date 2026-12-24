@@ -150,7 +150,7 @@ def aggregate_gsc(rows, keys):
         # Input is an already segmented page/query export, not arbitrary pivoted data.
         if set(r) - {"page", "query", "clicks", "impressions", "position", "ctr"}:
             raise InputError("Use a page,query GSC export without extra dimensions; segment upstream")
-        page, query = optional_url(r["page"]), r["query"].strip()
+        page, query = optional_url(r["page"]), kd.unguard(r["query"]).strip()
         if not query or page is None:  # e.g. android-app:// pages: not web URLs
             continue
         # Google reports jump links (/page#section) as separate rows: added up, not duplicates.
@@ -316,13 +316,18 @@ def graph(data, limit=100):
     edges = defaultdict(set)
     existing = defaultdict(set)
     inbound = defaultdict(set)
-    unobserved, skipped = set(), 0
+    unobserved, skipped, redirected = set(), 0, 0
+    # A link to a URL that redirects is a link to where it ends up.
+    final = {k:key_url(p["final_url"]) for k,p in sampled.items() if p.get("status")==200}
     for k,p in valid.items():
         for link in p.get("internal_links", []):
             dest = optional_url(link[0])
             if dest is None:
                 skipped+=1
                 continue
+            if final.get(dest,dest)!=dest:
+                dest = final[dest]
+                redirected+=1
             existing[k].add(dest)
             if dest == k or origin(dest)!=origin(k) or {"nofollow","ugc","sponsored"} & set(str(link[2]).lower().split()):
                 skipped+=1
@@ -379,7 +384,7 @@ def graph(data, limit=100):
     return {"kind":"internal_graph","sampled_pages":len(sampled),"eligible_pages":len(valid),
             "edges":[{"source":k,"destination":v} for k in sorted(edges) for v in sorted(edges[k])],
             "nodes":[{"url":k,"inlinks":len(inbound[k]),"outlinks":len(edges[k]),"crawl_depth":valid[k].get("depth")} for k in sorted(valid)],
-            "unobserved_destinations":len(unobserved),"skipped_edges":skipped,"recommendations":proposals[:limit],
+            "unobserved_destinations":len(unobserved),"skipped_edges":skipped,"links_via_redirect":redirected,"recommendations":proposals[:limit],
             "limitations":["Graph is of sampled, parsed, same-origin 200 self-canonical (or no canonical) HTML pages. Not full site or Google PageRank.",
                            "Zero inbound links in the sample is not proof of an orphan.",
                            "Suggestions stay within one language and ignore terms common to the whole site; at most three sources per destination.",
@@ -537,24 +542,45 @@ def require_paid(a, plan):
         return False
     if not a.allow_paid:
         raise InputError("Paid request: run --dry-run first, follow the spending rule in SKILL.md, then pass --allow-paid")
+    if a.out:  # prove the result can be saved before paying for it
+        try:
+            with open(a.out,"x",encoding="utf-8"):
+                pass
+            os.unlink(a.out)
+        except OSError as e:
+            raise InputError(f"Cannot write --out ({type(e).__name__}); nothing was requested") from None
     return True
+
+
+def paid_run(a, plan, parse):
+    """Send the plan in order. A failure stops it, but what was already paid for is kept and marked partial."""
+    meter, rows, failure = kd.Meter(a), [], {}
+    for i,(endpoint,task) in enumerate(plan):
+        if i:
+            time.sleep(a.pause)
+        try:
+            rows.extend(parse(meter.post(endpoint,task,a.cmd),task))
+        except (sd.ApiError,InputError) as e:
+            if not rows:
+                meter.summary()
+                raise
+            print(f"error: {e}; saving the {len(rows)} rows obtained, the rest is pending",file=sys.stderr)
+            failure={"partial":True,"error":str(e),"pending":[{k:t[k] for k in ("keyword","target","target1","target2") if k in t} for _,t in plan[i:]]}
+            break
+    meter.summary()
+    return rows, meter.total, failure
 
 
 def cmd_labs(a):
     plan=labs_plan(a)
     if not require_paid(a,plan):
         return
-    meter=kd.Meter(a)
-    rows=[]
-    for i,(endpoint,task) in enumerate(plan):
-        if i:
-            time.sleep(a.pause)
-        rows.extend(labs_records(a.cmd,meter.post(endpoint,task,a.cmd),task))
-    meter.summary()
+    rows,cost,failure=paid_run(a,plan,lambda tasks,task:labs_records(a.cmd,tasks,task))
     emit(envelope(a.cmd,{"domain":domain(a.domain),"location_code":a.location_code,"language_code":a.language_code,
                          "limit_per_request":a.limit,"source":"DataForSEO Labs sample"},rows,
-                  reported_cost_usd=meter.total,limitations=["Third-party indexed sample, not exhaustive live rankings or measured traffic.",
+                  reported_cost_usd=cost,**failure,limitations=["Third-party indexed sample, not exhaustive live rankings or measured traffic.",
                     "Keyword gap means absent from provider's sampled intersection, not proof the domain never ranks. CPC/volume/intent are provider metrics."]),a)
+    return 2 if failure else 0
 
 
 def cmd_backlinks(a):
@@ -564,20 +590,16 @@ def cmd_backlinks(a):
     plan=[("/backlinks/summary/live",{"target":d,"exclude_internal_backlinks":True}) for d in targets]
     if not require_paid(a,plan):
         return
-    meter=kd.Meter(a)
-    rows=[]
-    for i,(endpoint,task) in enumerate(plan):
-        if i:
-            time.sleep(a.pause)
-        tasks=meter.post(endpoint,task,"backlinks-summary")
+    def parse(tasks,task):
         records=[r for t in tasks for r in (t.get("result") or [])]
         if len(records)!=1:
             raise InputError("Backlinks summary missing or ambiguous")
         r=records[0]
-        rows.append({"domain":task["target"],**{k:r.get(k) for k in ("rank","backlinks","referring_domains","referring_main_domains","referring_pages","broken_backlinks","broken_pages","backlinks_spam_score")}})
-    meter.summary()
+        return [{"domain":task["target"],**{k:r.get(k) for k in ("rank","backlinks","referring_domains","referring_main_domains","referring_pages","broken_backlinks","broken_pages","backlinks_spam_score")}}]
+    rows,cost,failure=paid_run(a,plan,parse)
     emit(envelope("backlinks-summary",{"source":"DataForSEO Backlinks summary","rank_scale":"provider default 0–1000","exclude_internal_backlinks":True},rows,
-                  reported_cost_usd=meter.total,limitations=["Third-party crawled database; vendor rank/spam scores are not Google metrics. Never disavow or buy links based only on these metrics."]),a)
+                  reported_cost_usd=cost,**failure,limitations=["Third-party crawled database; vendor rank/spam scores are not Google metrics. Never disavow or buy links based only on these metrics."]),a)
+    return 2 if failure else 0
 
 
 # -------------------------------------------------------------------------------- ranking observations
@@ -623,17 +645,12 @@ def cmd_rank(a):
                       "device":a.device,"depth":a.depth,"resolve_goto_urls":True}) for k in kws]
     if not require_paid(a,plan):
         return
-    meter=kd.Meter(a)
-    rows=[]
-    for i,(endpoint,task) in enumerate(plan):
-        if i:
-            time.sleep(a.pause)
-        results=kd.parse_serp(meter.post(endpoint,task,"rank-check"),task["keyword"],a.depth)
-        rows.extend(rank_observation(task["keyword"],results,targets,a.depth,a.subdomains))
-    meter.summary()
+    rows,cost,failure=paid_run(a,plan,lambda tasks,task:rank_observation(
+        task["keyword"],kd.parse_serp(tasks,task["keyword"],a.depth),targets,a.depth,a.subdomains))
     emit(envelope("rank",{"location_code":a.location_code,"language_code":a.language_code,"device":a.device,"depth":a.depth,
                          "domains":targets,"subdomains":a.subdomains,"panel":kws,"source":"DataForSEO Google organic live; rank_group"},
-                  rows,observed_at=dt.datetime.now(dt.timezone.utc).isoformat(),reported_cost_usd=meter.total),a)
+                  rows,observed_at=dt.datetime.now(dt.timezone.utc).isoformat(),reported_cost_usd=cost,**failure),a)
+    return 2 if failure else 0
 
 
 # -------------------------------------------------------------------------------- AI visibility panel (offline)
@@ -707,7 +724,11 @@ def cmd_geo(a):
     day=dt.date.fromisoformat(a.as_of) if a.as_of else dt.datetime.now(dt.timezone.utc).date()
     if not 1<=a.max_age_days<=3650:
         raise InputError("max-age-days must be 1..3650")
-    rows,summary=geo_panel(read_json(a.mentions),panel,targets,a.platform,a.subdomains,day-dt.timedelta(days=a.max_age_days),day)
+    try:
+        mentions=read_json(a.mentions)
+    except json.JSONDecodeError:
+        raise InputError("--mentions must be JSON: export it with keyword_data.py ai-mentions --format json") from None
+    rows,summary=geo_panel(mentions,panel,targets,a.platform,a.subdomains,day-dt.timedelta(days=a.max_age_days),day)
     emit(envelope("geo",{"source":"DataForSEO LLM Mentions export (topic-sampled)","platform":a.platform,
                          "location_code":a.location_code,"language_code":a.language_code,"panel":panel,"domains":targets,
                          "subdomains":a.subdomains,"max_age_days":a.max_age_days},rows,summary=summary,as_of=day.isoformat(),
@@ -981,7 +1002,7 @@ def paid_args(p, cap=10):
     p.add_argument("--dry-run",action="store_true")
     p.add_argument("--allow-paid",action="store_true")
     p.add_argument("--max-requests",type=int,default=cap)
-    p.add_argument("--stop-after-cost",type=float,help="Post-response USD threshold, not guaranteed ceiling")
+    p.add_argument("--stop-after-cost",type=float,default=.5,help="Post-response USD threshold (default 0.50), not a guaranteed ceiling")
     p.add_argument("--pause",type=float,default=5)
     output_arg(p)
 
@@ -1020,8 +1041,8 @@ def main(argv=None):
     p=sub.add_parser("rank-check"); p.add_argument("--domain",action="append",required=True)
     p.add_argument("--keywords-file",required=True); p.add_argument("--device",choices=("desktop","mobile"),default="desktop")
     p.add_argument("--depth",type=int,choices=(10,20,30,50,100),default=10)
-    p.add_argument("--max-keywords",type=int,default=50); p.add_argument("--subdomains",action="store_true")
-    paid_args(p,50); p.set_defaults(fn=cmd_rank)
+    p.add_argument("--max-keywords",type=int,default=25); p.add_argument("--subdomains",action="store_true")
+    paid_args(p,25); p.set_defaults(fn=cmd_rank)
     p=sub.add_parser("geo-panel"); p.add_argument("--mentions",required=True); p.add_argument("--questions-file",required=True)
     p.add_argument("--domain",action="append",required=True); p.add_argument("--platform",choices=("google","chat_gpt"),default="google")
     p.add_argument("--location-code",type=int,default=2724); p.add_argument("--language-code",default="es"); p.add_argument("--subdomains",action="store_true")

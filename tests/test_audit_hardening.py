@@ -154,6 +154,50 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(hits, [])
         self.assertIn(internal, renderer.blocked_origins)
 
+    @unittest.skipUnless(os.environ.get("SEO_PRO_TEST_RENDER"), "set SEO_PRO_TEST_RENDER=1 (needs Playwright)")
+    def test_real_render_main_page_redirect_keeps_real_address(self):
+        hits = []
+        class Internal(BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_GET(self):
+                hits.append(self.path); self.send_response(200); self.end_headers(); self.wfile.write(b"SECRET")
+        internal = self.server(Internal)
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def do_GET(self):
+                target = {"/geo": "/en/geo?a=1&b=2", "/out": internal + "/x", "/hop": "/out"}.get(self.path)
+                self.send_response(302 if target else 200)
+                if target:
+                    self.send_header("Location", target)
+                self.send_header("Content-Type", "text/html"); self.end_headers()
+                if not target:
+                    self.wfile.write(b"<body><script>document.body.append(location.pathname)</script></body>")
+        site = self.server(Site)
+        scope = sa.NetworkScope(); scope.authorize(site + "/")
+        renderer = sa.Renderer(sa.UA_DEFAULT, 5, 300, scope=scope)
+        self.addCleanup(renderer.close)
+        html, url = renderer.render(site + "/geo")
+        self.assertEqual(url, site + "/en/geo?a=1&b=2")
+        self.assertIn("/en/geo", html)
+        for path in ("/out", "/hop"):
+            try:
+                html, _ = renderer.render(site + path)
+            except sa.ScopeError:
+                html = ""
+            self.assertNotIn("SECRET", html)
+            self.assertIn(internal, renderer.blocked_origins)
+        self.assertEqual(hits, [])
+
+    def test_provider_message_never_shows_bare_token(self):
+        with patch.dict(os.environ, {"DATAFORSEO_LOGIN": "user@example.com", "DATAFORSEO_PASSWORD": "synthetic-pass"}):
+            token = kd._auth()["Authorization"].split(" ")[1]
+            result = {"cost": 0, "status_code": 20000, "tasks": [{"status_code": 40501, "status_message": f"bad {token} user@example.com synthetic-pass"}]}
+            with patch.object(kd._sd, "_request", return_value=result), redirect_stderr(io.StringIO()), \
+                 self.assertRaises(sd.ApiError) as ctx:
+                kd.Meter(SimpleNamespace(max_requests=1, stop_after_cost=None)).post("/x", {}, "t")
+        for secret in (token, "user@example.com", "synthetic-pass"):
+            self.assertNotIn(secret, str(ctx.exception))
+
     def test_unresolvable_name_is_a_real_failure_not_a_scope_exclusion(self):
         audit = sa.Audit(sa.UA_DEFAULT, 1)
         audit.scope.authorize("https://example.com/")

@@ -151,6 +151,8 @@ class Meter:
         if self.stop_after_cost is not None and self.total >= self.stop_after_cost:
             raise ApiError("Reported cost threshold reached; no further paid requests sent")
         auth = _auth()
+        secrets = [*auth.values(), *(v.split(" ")[-1] for v in auth.values()),
+                   os.environ.get("DATAFORSEO_LOGIN"), os.environ.get("DATAFORSEO_PASSWORD")]
         self.requests += 1
         # A lost response may still be billable. Never retry a paid POST automatically.
         try:
@@ -168,13 +170,13 @@ class Meter:
             self.total += cost
             print(f"[{label}] cost: ${cost:.4f}", file=sys.stderr)
         if data.get("status_code") not in (None, 20000):
-            raise ApiError(f"DataForSEO status {data.get('status_code')}{_sd.provider_message(data.get('status_message'), auth.values())}")
+            raise ApiError(f"DataForSEO status {data.get('status_code')}{_sd.provider_message(data.get('status_message'), secrets)}")
         if self.stop_after_cost is not None and not known_cost:
             raise ApiError("Provider did not report a cost; budget cannot be tracked, stopping")
         tasks = data.get("tasks") or []
         for t in tasks:
             if t.get("status_code") != 20000:
-                raise ApiError(f"DataForSEO task status {t.get('status_code')}{_sd.provider_message(t.get('status_message'), auth.values())}")
+                raise ApiError(f"DataForSEO task status {t.get('status_code')}{_sd.provider_message(t.get('status_message'), secrets)}")
         return tasks
 
     def summary(self):
@@ -404,15 +406,18 @@ def _load_serps(path: str) -> dict[str, list[str]]:
     return serps
 
 
+def unguard(text: str) -> str:
+    """Undo the apostrophe our own CSV exports put before text a spreadsheet would run as a formula."""
+    return text[1:] if text.startswith("'") and _sd._safe_cell(text[1:]) == text else text
+
+
 def _load_volumes(path: str) -> dict[str, float]:
     vols = {}
     with open(path, encoding="utf-8-sig", newline="") as fh:
         for r in csv.DictReader(fh):
             try:
                 kw = r.get("keyword") or ""
-                if kw.startswith("'") and _sd._safe_cell(kw[1:]) == kw:  # undo our own spreadsheet guard
-                    kw = kw[1:]
-                vols[kw.lower()] = float(r.get("search_volume") or "")
+                vols[unguard(kw).lower()] = float(r.get("search_volume") or "")
             except ValueError:
                 continue
     return vols

@@ -92,6 +92,8 @@ Existing `scripts/keyword_data.py ai-mentions` collects providers' observed answ
 For a fixed list of questions, compare only exact normalised matches with unambiguous dated responses and known source lists. Coverage is observed questions / total panel. Report per-domain citation frequency among observed questions; relative citation share among tracked domains is not global market share. Unknown rows (missing, conflicting, stale, unavailable source data) must not be reported as uncited. Use source-domain citations rather than unmeasured brand mentions in the text. A cached answer unchanged by date is not a new experiment. By default responses older than 90 days are labelled stale and excluded from observed coverage; use the same max-age-days and an explicit as-of date for reproducible runs.
 
 ```bash
+python keyword_data.py ai-mentions --keyword "your topic" --limit 100 --format json --max-requests 1 --dry-run
+python keyword_data.py ai-mentions --keyword "your topic" --limit 100 --format json --max-requests 1 --out broad-topic.json
 python seo_intelligence.py geo-panel --mentions broad-topic.json --questions-file questions.txt --domain example.com --domain rival.com --platform google --location-code 2724 --language-code es --out geo-today.json
 ```
 
@@ -103,4 +105,4 @@ Save with kind `geo`. Compare two matched panels using snapshot-compare; only a 
 - [DataForSEO Labs overview](https://docs.dataforseo.com/v3/dataforseo_labs/google/overview/), [domain intersection](https://docs.dataforseo.com/v3/dataforseo_labs/google/domain_intersection/live/), [ranked keywords](https://docs.dataforseo.com/v3/dataforseo_labs/google/ranked_keywords/live/), [competitors](https://docs.dataforseo.com/v3/dataforseo_labs/google/competitors_domain/live/), [backlinks summary](https://docs.dataforseo.com/v3/backlinks/summary/live/), [organic live SERP](https://docs.dataforseo.com/v3/serp/google/organic/live/advanced/).
 - [GA4 Data API basics](https://developers.google.com/analytics/devguides/reporting/data/v1/basics), [GA4 metrics and dimensions](https://developers.google.com/analytics/devguides/reporting/data/v1/api-schema).
 
-API contracts reviewed 2026-12-24; new requests were tested against mocks, not paid/live provider data. Check current contracts, scopes and prices before running; the APIs and returned datasets can change. If a capability cannot be verified, state that instead of inventing data.
+API contracts reviewed and checked once with live Search Console, GA4 and DataForSEO data on 2026-12-24. Check current contracts, scopes and prices before running; the APIs and returned datasets can change. If a capability cannot be verified, state that instead of inventing data.
