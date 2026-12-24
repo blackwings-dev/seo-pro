@@ -48,7 +48,7 @@ import urllib.request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 GSC_BASE = os.environ.get("GSC_API_BASE", "https://www.googleapis.com/webmasters/v3")
 GSC_INSPECT = os.environ.get("GSC_INSPECT_URL", "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect")
@@ -69,8 +69,33 @@ class ApiError(RuntimeError):
     pass
 
 
+class _NoApiRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Even a redirect from the intended provider must never forward an API secret.
+        return None
+
+
+_API_OPENER = urllib.request.build_opener(_NoApiRedirect())
+_API_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _safe_api_url(url: str) -> str:
+    """Only print authority/path; never include query values or credentials in API errors."""
+    p = urllib.parse.urlsplit(url)
+    return f"{p.scheme}://{p.hostname or 'invalid'}{p.path}"
+
+
 def _request(url: str, method: str = "GET", body: dict | None = None, headers: dict | None = None,
              retries: int = 3, timeout: float = 60) -> dict:
+    p = urllib.parse.urlsplit(url)
+    if p.username is not None or p.password is not None or not p.hostname:
+        raise ApiError("Invalid API destination")
+    # Local loopback is supported only for explicit offline test mocks. Real APIs require HTTPS.
+    if p.scheme != "https" and not (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1", "::1")):
+        raise ApiError("API destination must use HTTPS (except explicit loopback test fixtures)")
+    if retries < 1:
+        raise ApiError("retries must be at least one")
+    label = _safe_api_url(url)
     data = json.dumps(body).encode() if body is not None else None
     hdrs = {"Accept": "application/json", "User-Agent": f"seo-pro-search-data/{__version__}"}
     if data is not None:
@@ -79,28 +104,35 @@ def _request(url: str, method: str = "GET", body: dict | None = None, headers: d
     for attempt in range(retries):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw = r.read().decode("utf-8", "replace") or "{}"
+            with _API_OPENER.open(req, timeout=timeout) as r:
+                raw = r.read(_API_MAX_BYTES + 1)
+            if len(raw) > _API_MAX_BYTES:
+                raise ApiError(f"API response exceeds {_API_MAX_BYTES} bytes for {label}")
+            raw = raw.decode("utf-8", "replace") or "{}"
             try:
-                return json.loads(raw)
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise ApiError(f"Unexpected API response shape from {label}")
+                return parsed
             except json.JSONDecodeError:
-                raise ApiError(f"Non-JSON response from {url.split('?')[0]}: {raw[:200]!r}") from None
+                raise ApiError(f"Non-JSON response from {label}") from None
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:500]
+            # Provider bodies may echo secrets, private queries or prompt injections: keep only status.
+            e.close()
             if e.code in (429, 500, 503) and attempt < retries - 1:
                 time.sleep(2 ** attempt * 2)
                 continue
-            raise ApiError(f"HTTP {e.code} for {url.split('?')[0]}: {detail}") from None
+            raise ApiError(f"HTTP {e.code} for {label}") from None
         except urllib.error.URLError as e:
             if attempt < retries - 1:
                 time.sleep(2 ** attempt)
                 continue
-            raise ApiError(f"Network error for {url.split('?')[0]}: {e.reason}") from None
+            raise ApiError(f"Network error for {label}: {type(e.reason).__name__}") from None
         except (TimeoutError, http.client.HTTPException, ConnectionError) as e:
             if attempt < retries - 1:
                 time.sleep(2 ** attempt)
                 continue
-            raise ApiError(f"Network error for {url.split('?')[0]}: {type(e).__name__}: {e}") from None
+            raise ApiError(f"Network error for {label}: {type(e).__name__}") from None
     raise ApiError("unreachable")
 
 
@@ -115,16 +147,28 @@ def _site_path(site: str) -> str:
     return urllib.parse.quote(site, safe="")
 
 
-def _write_csv(rows: list[dict], out: str | None, fields: list[str] | None = None):
+def _safe_cell(value):
+    if isinstance(value, str) and value and (value[0] in "\t\r\n" or value.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))):
+        return "'" + value
+    return value
+
+
+def _write_csv(rows: list[dict], out: str | None, fields: list[str] | None = None, raw: bool = False):
     fields = fields or (list(rows[0].keys()) if rows else [])
     if not out and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", newline="")  # Windows consoles: no \r\r\n, no cp1252
+        sys.stdout.reconfigure(encoding="utf-8", newline="")
     fh = open(out, "w", newline="", encoding="utf-8") if out else sys.stdout
-    w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
-    w.writeheader()
-    w.writerows(rows)
+    try:
+        # Headers can also be supplied by an upstream API.
+        w = csv.writer(fh)
+        clean = (lambda v: v) if raw else _safe_cell
+        w.writerow([clean(k) for k in fields])
+        for r in rows:
+            w.writerow([clean(r.get(k, "")) for k in fields])
+    finally:
+        if out:
+            fh.close()
     if out:
-        fh.close()
         print(f"{len(rows)} rows written to {out}", file=sys.stderr)
 
 
@@ -163,6 +207,8 @@ def gsc_query(args):
         raise ApiError(f"Unsupported dimensions: {bad}")
     if args.type not in GSC_TYPES:
         raise ApiError(f"--type must be one of {GSC_TYPES}")
+    if not 1 <= args.row_limit <= 25000 or not 1 <= args.max_rows <= 500000:
+        raise ApiError("row-limit must be 1..25000 and max-rows 1..500000")
     body = {"startDate": args.start, "endDate": args.end, "dimensions": dims, "type": args.type,
             "rowLimit": min(args.row_limit, 25000), "startRow": 0, "dataState": args.data_state}
     fg = _parse_filters(args.filter)
@@ -437,23 +483,35 @@ def compare(args):
         for r in _load(args.map):
             old = (r.get("old_url") or r.get("old") or "").strip()
             if old and not old.startswith("#"):
-                mapping[old] = (r.get("new_url") or r.get("new") or "").strip()
+                new = (r.get("new_url") or r.get("new") or "").strip()
+                if old in mapping and mapping[old] != new:
+                    raise ApiError("Conflicting migration mapping for the same old URL")
+                mapping[old] = new
     rows = []
-    for k in set(before) | set(after) | set(mapping):
-        target = mapping.get(k, k)
-        b = before.get(k, {"clicks": 0, "impressions": 0, "pos_x_impr": 0})
-        a = after.get(target, {"clicks": 0, "impressions": 0, "pos_x_impr": 0})
-        if args.map and k not in mapping:
-            continue
+    zero = {"clicks": 0, "impressions": 0, "pos_x_impr": 0}
+    groups = defaultdict(list)
+    if args.map:
+        for old, new in mapping.items():
+            # Retired URLs get independent groups; merging them would hide distinct losses.
+            groups[(new, "" if new else old)].append(old)
+    else:
+        for key in set(before) | set(after):
+            groups[(key, "")].append(key)
+    for (target, _retired), olds in sorted(groups.items()):
+        b = {metric: sum(before.get(old, zero)[metric] for old in olds) for metric in zero}
+        a = after.get(target, zero) if target else zero
+        k = " | ".join(sorted(olds))
         rows.append({args.key: k, "after_key": target, "clicks_before": int(b["clicks"]), "clicks_after": int(a["clicks"]),
                      "clicks_delta": int(a["clicks"] - b["clicks"]),
                      "impr_before": int(b["impressions"]), "impr_after": int(a["impressions"]),
                      "impr_delta": int(a["impressions"] - b["impressions"]),
                      "pos_before": round(b["pos_x_impr"] / b["impressions"], 2) if b["impressions"] else "",
                      "pos_after": round(a["pos_x_impr"] / a["impressions"], 2) if a["impressions"] else ""})
+    if args.map:
+        print("Mapped cohorts only; old URLs sharing a destination are aggregated, destination counted once. Unmapped URLs are excluded.", file=sys.stderr)
     rows.sort(key=lambda r: r["clicks_delta"])
     tb, ta = sum(r["clicks_before"] for r in rows), sum(r["clicks_after"] for r in rows)
-    print(f"Total clicks: {tb} → {ta} ({ta - tb:+d}). Biggest losers first. Observational only: check releases, "
+    print(f"{'Mapped' if args.map else 'Total'} clicks: {tb} → {ta} ({ta - tb:+d}). Biggest losers first. Observational only: check releases, "
           "seasonality and demand before attributing a cause (playbooks/measurement.md X14).", file=sys.stderr)
     _write_csv(rows, args.out)
 

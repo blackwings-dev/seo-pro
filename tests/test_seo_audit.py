@@ -38,6 +38,7 @@ class AuditTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
         shutil.rmtree(cls.tmp)
 
     def audit(self, *extra):
@@ -89,6 +90,7 @@ class AuditTest(unittest.TestCase):
         handler = functools.partial(handler_cls, directory=directory)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return f"http://127.0.0.1:{srv.server_address[1]}/"
 

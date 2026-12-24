@@ -40,6 +40,7 @@ import argparse
 import base64
 import csv
 import json
+import math
 import os
 import sys
 import time
@@ -48,7 +49,7 @@ import urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import search_data as _sd  # noqa: E402  (shared HTTP client with retries and CSV writer)
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 DFS_BASE = os.environ.get("DATAFORSEO_API_BASE", "https://api.dataforseo.com/v3")
 EP_VOLUME = "/keywords_data/google_ads/search_volume/live"
@@ -138,27 +139,43 @@ def _auth() -> dict:
 class Meter:
     """Adds up the `cost` DataForSEO returns and prints it; never estimates."""
 
-    def __init__(self):
+    def __init__(self, args=None):
         self.total = 0.0
         self.requests = 0
+        self.max_requests = getattr(args, "max_requests", 200)
+        self.stop_after_cost = getattr(args, "stop_after_cost", None)
 
     def post(self, endpoint: str, task: dict, label: str) -> list[dict]:
-        data = _sd._request(DFS_BASE + endpoint, "POST", [task], _auth(), timeout=300 if task.get("resolve_goto_urls") else 60)
+        if self.requests >= self.max_requests:
+            raise ApiError("Request budget reached; no further paid requests sent")
+        if self.stop_after_cost is not None and self.total >= self.stop_after_cost:
+            raise ApiError("Reported cost threshold reached; no further paid requests sent")
+        auth = _auth()
         self.requests += 1
+        # A lost response may still be billable. Never retry a paid POST automatically.
+        try:
+            data = _sd._request(DFS_BASE + endpoint, "POST", [task], auth, retries=1,
+                                timeout=300 if task.get("resolve_goto_urls") else 60)
+        except ApiError as e:
+            self.summary()
+            raise ApiError(f"{e}; request may have been billed, check provider before retrying") from None
         cost = data.get("cost")
-        if isinstance(cost, (int, float)):
+        known_cost = isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0
+        if known_cost:
             self.total += cost
             print(f"[{label}] cost: ${cost:.4f}", file=sys.stderr)
         if data.get("status_code") not in (None, 20000):
-            raise ApiError(f"DataForSEO {data.get('status_code')}: {data.get('status_message')}")
+            raise ApiError(f"DataForSEO status {data.get('status_code')}")
+        if self.stop_after_cost is not None and not known_cost:
+            raise ApiError("Provider did not report a cost; budget cannot be tracked, stopping")
         tasks = data.get("tasks") or []
         for t in tasks:
             if t.get("status_code") != 20000:
-                raise ApiError(f"DataForSEO task {t.get('status_code')}: {t.get('status_message')}")
+                raise ApiError(f"DataForSEO task status {t.get('status_code')}")
         return tasks
 
     def summary(self):
-        print(f"total cost: ${self.total:.4f} in {self.requests} request(s) (as reported by DataForSEO)", file=sys.stderr)
+        print(f"total cost: ${self.total:.4f} in {self.requests} request(s) (known provider-reported cost; failed attempts may be billable)", file=sys.stderr)
 
 
 def _loc(args) -> dict:
@@ -166,6 +183,8 @@ def _loc(args) -> dict:
 
 
 def _dry(args, plan: list[tuple[str, dict]]) -> bool:
+    if len(plan) > args.max_requests:
+        raise ApiError(f"{len(plan)} planned requests exceed --max-requests {args.max_requests}")
     if not args.dry_run:
         return False
     for ep, task in plan:
@@ -298,7 +317,7 @@ def kw_volume(args) -> int:
     plan = [(EP_VOLUME, {"keywords": b, **_loc(args)}) for b in batches]
     if _dry(args, plan):
         return 0
-    meter, rows = Meter(), []
+    meter, rows = Meter(args), []
     for i, (ep, task) in enumerate(plan):
         if i:
             time.sleep(args.pause)
@@ -317,7 +336,7 @@ def kw_ideas(args) -> int:
         task["filters"] = ["keyword_info.search_volume", ">=", args.min_volume]
     if _dry(args, [(EP_IDEAS, task)]):
         return 0
-    meter = Meter()
+    meter = Meter(args)
     rows = parse_ideas(meter.post(EP_IDEAS, task, "kw-ideas"))
     meter.summary()
     _emit(rows, args, ["keyword", "search_volume", "cpc", "competition", "competition_level",
@@ -348,7 +367,7 @@ def serp(args) -> int:
     plan = [(EP_SERP, _serp_task(k, args)) for k in kws]
     if _dry(args, plan):
         return 0
-    meter = Meter()
+    meter = Meter(args)
     data = fetch_serps(kws, args, meter)
     meter.summary()
     bad = sum(1 for rows in data.values() for r in rows if r["unresolved"])
@@ -405,7 +424,7 @@ def kw_cluster(args) -> int:
         check_cap(kws, args.max_keywords)
         if _dry(args, [(EP_SERP, _serp_task(k, args)) for k in kws]):
             return 0
-        meter = Meter()
+        meter = Meter(args)
         serps = {k: [r["url"] for r in rows] for k, rows in fetch_serps(kws, args, meter).items()}
         meter.summary()
     volumes = _load_volumes(args.volumes) if args.volumes else {}
@@ -511,7 +530,7 @@ def ai_mentions(args) -> int:
         print("DRY RUN  1 request; nothing sent, nothing charged. Billed per request plus per returned row "
               "(--limit caps the rows; an empty answer is still billed).", file=sys.stderr)
         return 0
-    meter = Meter()
+    meter = Meter(args)
     rows, total = parse_mentions(meter.post(EP_MENTIONS, task, "ai-mentions"), args.url or [], args.subpaths,
                                  args.domain or [], args.subdomains)
     meter.summary()
@@ -543,6 +562,8 @@ def _common(s, fmt_default: str):
     s.add_argument("--language-code", default="es", help="language code (default es)")
     s.add_argument("--max-keywords", type=int, default=200, help="refuse a longer list (default 200)")
     s.add_argument("--dry-run", action="store_true", help="show the requests, send nothing, charge nothing")
+    s.add_argument("--max-requests", type=int, default=200, help="hard cap on paid requests per invocation (default 200)")
+    s.add_argument("--stop-after-cost", type=float, help="stop before the next request once reported USD cost reaches this value; not a hard spend ceiling")
     s.add_argument("--pause", type=float, default=5.0, help="seconds between requests (default 5)")
     s.add_argument("--format", choices=("csv", "json"), default=fmt_default)
     s.add_argument("--out")
@@ -592,12 +613,18 @@ def main(argv=None) -> int:
     s.add_argument("--location-code", type=int, default=2724, help="DataForSEO location code (default 2724, Spain)")
     s.add_argument("--language-code", default="es", help="language code (default es)")
     s.add_argument("--dry-run", action="store_true", help="show the request, send nothing, charge nothing")
+    s.add_argument("--max-requests", type=int, default=1)
+    s.add_argument("--stop-after-cost", type=float, help="stop before next request at reported USD cost; a single request can exceed it")
     s.add_argument("--pause", type=float, default=0.0, help=argparse.SUPPRESS)
     s.add_argument("--format", choices=("csv", "json"), default="csv")
     s.add_argument("--out")
     s.set_defaults(fn=ai_mentions)
     args = ap.parse_args(argv)
     try:
+        if args.max_requests < 1 or (args.stop_after_cost is not None and (not math.isfinite(args.stop_after_cost) or args.stop_after_cost <= 0)):
+            raise ApiError("max-requests and stop-after-cost must be positive finite values")
+        if getattr(args, "pause", 0) < 0:
+            raise ApiError("pause cannot be negative")
         return args.fn(args) or 0
     except ApiError as e:
         print(f"error: {e}", file=sys.stderr)

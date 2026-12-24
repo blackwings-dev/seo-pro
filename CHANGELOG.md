@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.0 — 2026-12-23
+
+- Condensed skill entrypoint with explicit audit, strategy and implementation boundaries; all core and specialised references retained.
+- Auditor 1.6.0: authorised origin scope, DNS preflight, bounded decompression and redirect errors, agent-specific robots directives and partial robots coverage; optional renderer network guard. Guard is not a full SSRF sandbox.
+- Search data 1.2.0: no API redirects, bounded response bodies, redacted errors, spreadsheet-safe CSV, many-to-one migration comparisons counting each destination once.
+- Keyword data 1.2.0: no automatic paid POST retries, explicit request cap and optional post-response cost threshold, paid workflow approval.
+- `robots.txt`: a site-wide `Disallow: /` with exceptions is reported as "mostly blocked" and stays critical for Google, Bing and AI search agents; ordinary exclusions such as `/api/` count as "allowed".
+- Works behind proxies that resolve DNS themselves; `--allow-private` audits your own LAN or VPN sites.
+- Spending rule: up to 25 requests and $0.50 per task without asking, one question beyond that.
+- Crawl logs 1.1.0: default query-value and impostor-IP redaction; failed DNS lookup remains unverified. Added regression tests and clarified CLI/CSV constraints.
+
 ## 1.8.0 — 2026-11-28
 
 Corrections so the skill says what Google's documentation says. Every figure and sentence below was checked against the original Google page on 2026-11-28 (HTML fetched with curl and read in full, not a WebFetch summary).

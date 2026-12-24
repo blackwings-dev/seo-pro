@@ -25,8 +25,9 @@ from __future__ import annotations
 
 import argparse
 import csv
-import gzip
 import html as htmllib
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -44,7 +45,7 @@ from html.parser import HTMLParser
 from typing import Optional
 from xml.etree import ElementTree
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 UA_DEFAULT = ("Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36 (compatible; seo-pro-audit/1.0)")
@@ -92,6 +93,112 @@ def _is_local(host: str) -> bool:
     return host in ("localhost", "127.0.0.1", "::1", "[::1]") or host.endswith(".localhost") or host.endswith(".test")
 
 
+class ScopeError(ValueError):
+    """An URL was excluded by the audit's network policy, not by the website."""
+
+
+def url_origin(url: str) -> tuple[str, str, int]:
+    if any(ord(c) < 32 or ord(c) == 127 for c in url) or "\\" in url:
+        raise ScopeError("unsafe character in URL")
+    try:
+        p = urllib.parse.urlsplit(url)
+        if p.scheme.lower() not in ("http", "https") or not p.hostname or p.username is not None or p.password is not None:
+            raise ScopeError("only HTTP(S) URLs without credentials are allowed")
+        host = p.hostname.lower().rstrip(".").encode("idna").decode("ascii")
+        port = p.port if p.port is not None else (443 if p.scheme == "https" else 80)
+        if port < 1:
+            raise ScopeError("invalid port")
+    except (UnicodeError, ValueError) as e:
+        if isinstance(e, ScopeError):
+            raise
+        raise ScopeError("invalid URL") from None
+    return p.scheme.lower(), host, port
+
+
+def resolved_addresses(host: str, port: int):
+    try:
+        return {ipaddress.ip_address(a[4][0].split("%")[0]) for a in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+    except (OSError, ValueError):
+        raise ScopeError("could not validate destination DNS") from None
+
+
+def public_address(addr) -> bool:
+    # Normalize IPv4-mapped IPv6 before checking; is_global alone treats multicast as global.
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return addr.is_global and not any((addr.is_loopback, addr.is_private, addr.is_link_local,
+                                      addr.is_multicast, addr.is_reserved, addr.is_unspecified))
+
+
+def private_address(addr) -> bool:
+    """LAN, VPN and carrier-grade NAT ranges. Never loopback, link-local (cloud metadata) or special ranges."""
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return not addr.is_global and not any((addr.is_loopback, addr.is_link_local, addr.is_multicast,
+                                           addr.is_reserved, addr.is_unspecified))
+
+
+def uses_proxy(scheme: str, host: str) -> bool:
+    """True when urllib will send this host through a configured proxy, which then resolves the name."""
+    return bool(urllib.request.getproxies().get(scheme)) and not urllib.request.proxy_bypass(host)
+
+
+class NetworkScope:
+    """Explicit targets and their ordinary HTTP/HTTPS/www variants; never grant access from page data.
+
+    This is a client-side guard, not an SSRF sandbox: proxies and browser DNS may resolve again.
+    Run audits of hostile sites in an isolated network with no private services or credentials.
+    """
+    def __init__(self):
+        self.origins = set()
+        self.local = set()
+        self.private = set()
+        self._proxy_noted = set()
+
+    def authorize(self, url: str, variants: bool = True, private: bool = False):
+        """`private` lets this exact origin (not its variants) resolve to a private network address."""
+        scheme, host, port = url_origin(url)
+        self.origins.add((scheme, host, port))
+        if private:
+            self.private.add((scheme, host, port))
+        if _is_local(host):
+            self.local.add((scheme, host, port))
+            return
+        if variants and port == (443 if scheme == "https" else 80):
+            bare = host[4:] if host.startswith("www.") else host
+            for h in (bare, "www." + bare):
+                self.origins.update({("http", h, 80), ("https", h, 443)})
+
+    def check(self, url: str):
+        origin = url_origin(url)
+        if origin not in self.origins:
+            raise ScopeError("origin outside audit scope; explicitly add --allow-origin if authorized")
+        scheme, host, port = origin
+        try:
+            addresses = resolved_addresses(host, port)
+        except ScopeError:
+            # Behind a proxy the local machine often cannot resolve public names: the proxy does it.
+            # The origin is already authorised; what is lost is only the local check of its address.
+            if origin in self.local or not uses_proxy(scheme, host):
+                raise
+            if host not in self._proxy_noted:
+                self._proxy_noted.add(host)
+                print(f"note: {host} is resolved by the configured proxy; its address was not checked locally", file=sys.stderr)
+            return origin
+        if origin in self.local:
+            # Local development stays on an explicitly selected loopback origin, not arbitrary private networks.
+            if not addresses or not all(a.is_loopback for a in addresses):
+                raise ScopeError("local target must resolve only to loopback")
+        elif origin in self.private:
+            if not addresses or not all(public_address(a) or private_address(a) for a in addresses):
+                raise ScopeError("loopback, link-local or special address blocked")
+        elif not addresses or not all(public_address(a) for a in addresses):
+            raise ScopeError("non-public destination blocked; for your own private network use --allow-private")
+        return origin
+
+
 _ctx = ssl.create_default_context()
 _OPENER_PROXY = urllib.request.build_opener(_NoRedirect(), urllib.request.HTTPSHandler(context=_ctx))
 _OPENER_DIRECT = urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}),
@@ -118,67 +225,94 @@ GOOGLEBOT_HTML_LIMIT = 2_000_000
 
 
 def fetch(url: str, ua: str, timeout: float, method: str = "GET", extra_headers: Optional[dict] = None,
-          max_bytes: int = 5_000_000) -> Response:
-    host = urllib.parse.urlsplit(url).hostname or ""
-    opener = _OPENER_DIRECT if _is_local(host) else _OPENER_PROXY
+          max_bytes: int = 5_000_000, scope: Optional[NetworkScope] = None) -> Response:
+    t0 = time.monotonic()
+    try:
+        if scope is None:
+            scope = NetworkScope()
+            scope.authorize(url, variants=False)
+        origin = scope.check(url)
+        host = origin[1]
+        if method not in ("GET", "HEAD"):
+            raise ScopeError("audit only permits GET/HEAD")
+    except ScopeError as e:
+        return Response(url, 0, {}, b"", time.monotonic() - t0, error=f"scope: {e}")
+    opener = _OPENER_DIRECT if _is_local(host) or origin in scope.private else _OPENER_PROXY
     headers = {"User-Agent": ua, "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                "Accept-Encoding": "gzip"}  # no Accept-Language: Googlebot does not send it
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(url, headers=headers, method=method)
-    t0 = time.monotonic()
     try:
-        resp = opener.open(req, timeout=timeout)
-        status, hdrs, raw = resp.status, resp.headers, resp.read(max_bytes)
-    except urllib.error.HTTPError as e:  # 3xx (not followed), 4xx, 5xx
-        status, hdrs = e.code, e.headers
+        req = urllib.request.Request(url, headers=headers, method=method)
         try:
-            raw = e.read(max_bytes)
-        except Exception:  # pragma: no cover
-            raw = b""
-    except (urllib.error.URLError, socket.timeout, ssl.SSLError, ConnectionError, OSError) as e:
+            resp = opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            resp = e  # preserve 3xx, 4xx, 5xx without following
+        with resp:
+            status, hdrs = resp.status, resp.headers
+            raw = resp.read(max_bytes + 1)
+    except (urllib.error.URLError, socket.timeout, ssl.SSLError, ConnectionError, OSError, ValueError, http.client.HTTPException) as e:
         reason = getattr(e, "reason", e)
         return Response(url, 0, {}, b"", time.monotonic() - t0, error=str(reason))
-    elapsed = time.monotonic() - t0
-    truncated = len(raw) >= max_bytes
+    truncated = len(raw) > max_bytes
+    raw = raw[:max_bytes]
     hmap = {k.lower(): v for k, v in hdrs.items()} if hdrs else {}
+    if hdrs and hdrs.get_all("X-Robots-Tag"):
+        # Keep each field boundary: a user-agent qualifier on one line cannot leak into the next.
+        hmap["x-robots-tag"] = "\n".join(hdrs.get_all("X-Robots-Tag"))
     if hmap.get("content-encoding", "").lower() == "gzip" and raw:
-        raw = _gunzip(raw)
-    return Response(url, status, hmap, raw, elapsed, truncated=truncated)
-
-
-def _gunzip(raw: bytes) -> bytes:
-    """Decompress gzip, tolerating bodies truncated at max_bytes (returns what could be decoded)."""
-    try:
-        return gzip.decompress(raw)
-    except (OSError, EOFError, zlib.error):
         try:
-            return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw)
-        except zlib.error:
-            return raw
+            raw, cut = _gunzip(raw, max_bytes)
+            truncated = truncated or cut
+        except ValueError as e:
+            return Response(url, status, hmap, b"", time.monotonic() - t0, error=str(e), truncated=True)
+    return Response(url, status, hmap, raw, time.monotonic() - t0, truncated=truncated)
 
 
-def fetch_follow(url: str, ua: str, timeout: float, max_hops: int = 10):
-    """Follow redirects manually. Returns (final_response, chain[(url, status)])."""
+def _gunzip(raw: bytes, max_bytes: int = 5_000_000) -> tuple[bytes, bool]:
+    """Bound *decoded* bytes too; gzip bombs cannot allocate arbitrary decompressed memory."""
+    chunks = []
+    remaining = max_bytes + 1
+    try:
+        while raw and remaining:
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            body = dec.decompress(raw, remaining)
+            chunks.append(body)
+            remaining -= len(body)
+            if not dec.eof:
+                return b"".join(chunks)[:max_bytes], True
+            raw = dec.unused_data
+        return b"".join(chunks)[:max_bytes], remaining == 0
+    except zlib.error:
+        raise ValueError("invalid gzip body") from None
+
+
+def fetch_follow(url: str, ua: str, timeout: float, max_hops: int = 10, scope: Optional[NetworkScope] = None):
+    """Follow redirects manually, validating each destination; never extend scope from Location."""
+    if scope is None:
+        scope = NetworkScope()
+        try:
+            scope.authorize(url)
+        except ScopeError:
+            pass
     chain = []
     current = url
     seen = set()
-    r = None
     for _ in range(max_hops + 1):
-        r = fetch(current, ua, timeout)
+        r = fetch(current, ua, timeout, scope=scope)
         chain.append((current, r.status if not r.error else f"ERROR: {r.error}"))
         if r.error or r.status not in (301, 302, 303, 307, 308):
             return r, chain
         loc = r.header("location")
         if not loc:
-            return r, chain
+            return Response(current, r.status, r.headers, b"", r.elapsed, error="redirect without Location"), chain
         nxt = urllib.parse.urljoin(current, loc)
+        seen.add(current)
         if nxt in seen:
             chain.append((nxt, "LOOP"))
-            return r, chain
-        seen.add(current)
+            return Response(current, r.status, r.headers, b"", r.elapsed, error="redirect loop"), chain
         current = nxt
-    return r, chain
+    return Response(r.url, r.status, r.headers, b"", r.elapsed, error="redirect hop limit exceeded"), chain
 
 
 def decode_body(r: Response) -> str:
@@ -254,8 +388,8 @@ class PageParser(HTMLParser):
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
-        if tag not in VOID and self._stack and self._stack[-1] == tag:
-            self._stack.pop()
+        if tag not in VOID:
+            self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
         if tag == "title":
@@ -358,7 +492,7 @@ class PageResult:
 class Renderer:
     """Optional headless Chromium (Playwright) to compare the served HTML with the rendered DOM."""
 
-    def __init__(self, ua: str, timeout: float, wait_ms: int = 1500):
+    def __init__(self, ua: str, timeout: float, wait_ms: int = 1500, scope: Optional[NetworkScope] = None):
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
@@ -367,10 +501,33 @@ class Renderer:
         self.wait_ms = wait_ms
         self._pw = sync_playwright().start()
         exe = os.environ.get("SEO_PRO_CHROMIUM") or None
-        self._browser = self._pw.chromium.launch(executable_path=exe) if exe else self._pw.chromium.launch()
-        self._ctx = self._browser.new_context(user_agent=ua, viewport={"width": 412, "height": 915})
+        try:
+            self._browser = self._pw.chromium.launch(executable_path=exe) if exe else self._pw.chromium.launch()
+        except Exception as e:
+            self._pw.stop()
+            raise RuntimeError(f"Chromium could not start ({type(e).__name__}); install the Playwright browser or rerun without --render") from None
+        self._ctx = self._browser.new_context(user_agent=ua, viewport={"width": 412, "height": 915},
+                                              service_workers="block", accept_downloads=False)
+        self.scope = scope or NetworkScope()
+        self.blocked = 0
+        self._ctx.route("**/*", self._route)
+        if hasattr(self._ctx, "route_web_socket"):
+            self._ctx.route_web_socket("**/*", lambda ws: ws.close())
+
+    def _route(self, route):
+        try:
+            if route.request.method not in ("GET", "HEAD"):
+                raise ScopeError("non-read request")
+            self.scope.check(route.request.url)
+        except ScopeError:
+            self.blocked += 1
+            route.abort()
+            return
+        route.continue_()
 
     def render(self, url: str) -> tuple[str, str]:
+        self.scope.check(url)
+        self.blocked = 0
         page = self._ctx.new_page()
         try:
             try:
@@ -378,6 +535,7 @@ class Renderer:
             except Exception:  # analytics/long-polling never go idle: use what has rendered so far
                 pass
             page.wait_for_timeout(self.wait_ms)
+            self.scope.check(page.url)
             return page.content(), page.url
         finally:
             page.close()
@@ -410,7 +568,7 @@ def page_signals(p: "PageParser", base: str, raw_html: str = "") -> dict:
             except json.JSONDecodeError:
                 pass
     return {"title": " ".join((p.title or "").split()), "description": " ".join((p.meta(name="description") or "").split()),
-            "canonical": norm(urllib.parse.urljoin(base, canon)) if canon else "", "noindex": "noindex" in robots,
+            "canonical": norm(urllib.parse.urljoin(base, canon)) if canon else "", "noindex": bool({"noindex", "none"} & robots_directives(p, "", ("googlebot",))),
             "h1": [h for lvl, h in p.headings if lvl == 1], "words": p.word_count, "links": links,
             "jsonld": sorted(set(types))}
 
@@ -427,6 +585,13 @@ class Audit:
         self._lazy_reported: set[str] = set()
         self.delay = 0.0
         self.renderer: Optional[Renderer] = None
+        self.scope = NetworkScope()
+
+    def fetch(self, url, **kwargs):
+        return fetch(url, self.ua, self.timeout, scope=self.scope, **kwargs)
+
+    def fetch_follow(self, url):
+        return fetch_follow(url, self.ua, self.timeout, scope=self.scope)
 
     def add(self, severity, practices, message, url="", evidence=""):
         self.findings.append(Finding(severity, practices, message, url, str(evidence)[:300]))
@@ -441,7 +606,7 @@ class Audit:
         variants = [f"{s}://{h}/" for s in ("http", "https") for h in (bare, "www." + bare)]
         finals = {}
         for v in variants:
-            r, chain = fetch_follow(v, self.ua, self.timeout)
+            r, chain = self.fetch_follow(v)
             hops = len(chain) - 1
             finals[v] = (r.url if not r.error else None, chain)
             if r.error:
@@ -477,6 +642,11 @@ class Audit:
                 new = urllib.parse.urljoin(base or old, new) if new else ""
                 exp = rec[2].strip() if len(rec) > 2 and rec[2].strip() else ""
                 rows.append((old, new, exp))
+        # The supplied migration map is explicit input, unlike redirects discovered on a crawled page.
+        for old, new, _exp in rows:
+            self.scope.authorize(old)
+            if new:
+                self.scope.authorize(new)
         olds = Counter(norm_strict(o) for o, _n, _e in rows)
         dup = [o for o, c in olds.items() if c > 1]
         if dup:
@@ -488,7 +658,7 @@ class Audit:
                      path, ", ".join(chained[:3]))
         results, counts = [], Counter()
         for old, new, exp in rows:
-            r, chain = fetch_follow(old, self.ua, self.timeout)
+            r, chain = self.fetch_follow(old)
             first = chain[0][1] if chain else None
             hops = sum(1 for _u, s in chain if isinstance(s, int) and s in (301, 302, 303, 307, 308))
             loop = any(s == "LOOP" for _u, s in chain)
@@ -498,6 +668,8 @@ class Audit:
             unchanged = bool(new) and norm_strict(new) == norm_strict(old)
             if loop:
                 problems.append(("critical", "M8", "redirect loop"))
+            elif r.error:
+                problems.append(("critical", "M8", f"could not verify redirect destination: {r.error}"))
             elif retire:
                 if final_status not in (404, 410) and (not exp or str(final_status) != exp):
                     if hops and urllib.parse.urlsplit(final_url).path in ("", "/"):
@@ -538,7 +710,7 @@ class Audit:
 
     def check_robots(self, base: str) -> list[str]:
         url = urllib.parse.urljoin(base, "/robots.txt")
-        r = fetch(url, self.ua, self.timeout)
+        r = self.fetch(url)
         info = {"url": url, "status": r.status or r.error}
         sitemaps: list[str] = []
         if r.error or r.status >= 500:
@@ -547,9 +719,13 @@ class Audit:
             self.site["robots"] = info
             return sitemaps
         if r.status in (301, 302, 307, 308):
-            r, _ = fetch_follow(url, self.ua, self.timeout)
+            r, _ = self.fetch_follow(url)
         if r.status == 404:
             self.add("info", "4", "No robots.txt (Google treats this as 'allow everything')", url)
+            self.site["robots"] = info
+            return sitemaps
+        if r.status != 200 or r.error or r.truncated:
+            self.add("info", "4", "robots.txt could not be fully evaluated; access rules not verified", url, r.error or r.status)
             self.site["robots"] = info
             return sitemaps
         text = decode_body(r)
@@ -563,25 +739,40 @@ class Audit:
         info["sitemaps"] = sitemaps
         star = groups.get("*", [])
         gbot = groups.get("googlebot", star)
-        if any(rule == ("disallow", "/") for rule in gbot):
+        path = urllib.parse.urlsplit(base).path or "/"
+        query = urllib.parse.urlsplit(base).query
+        if query:
+            path += "?" + query
+        g_scope = robots_scope(gbot)
+        if g_scope == "blocked":
             self.add("critical", "4", "robots.txt blocks the ENTIRE site for Googlebot (Disallow: /)", url)
-        for res in ("/_next/", "/static/", "/assets/", "/wp-content/", "/wp-includes/", ".css", ".js"):
-            if any(kind == "disallow" and val and val != "/" and res.startswith(val.rstrip("*")) and len(val) > 1
-                   for kind, val in gbot):
+        elif g_scope == "mostly blocked":
+            self.add("warning" if robots_path_allowed(gbot, path) else "critical", "4",
+                     "robots.txt blocks the site for Googlebot (Disallow: /) except the paths it allows", url, allowed_paths(gbot))
+        for res in ("/_next/example.js", "/static/example.css", "/assets/example.js", "/wp-content/example.js", "/wp-includes/example.js"):
+            if g_scope == "allowed" and not robots_path_allowed(gbot, res):
                 self.add("critical", "4", f"robots.txt may block resources needed for rendering ({res})", url)
                 break
         ai = {}
         for bot in AI_BOTS:
             rules = groups.get(bot.lower(), star)
-            ai[bot] = "blocked" if any(rule == ("disallow", "/") for rule in rules) else "allowed"
+            ai[bot] = robots_scope(rules)
         info["bots"] = ai
-        blocked_search = [b for b in SEARCH_AI_BOTS if ai.get(b) == "blocked"]
+        if g_scope == "allowed" and not robots_path_allowed(gbot, path):
+            self.add("warning", "4", "robots.txt disallows the audited path for Googlebot", base, path)
+        blocked_search = [b for b in SEARCH_AI_BOTS if ai.get(b) in ("blocked", "mostly blocked")]
         if blocked_search:
-            self.add("warning", "37, A2", "AI search agents blocked: the site can't be cited in those products' search answers (fine only if deliberate)",
+            self.add("warning", "37, A2", "AI search agents blocked by declared robots rules; access and citations may be limited (confirm intent and actual crawler behaviour)",
                      url, ", ".join(blocked_search))
         bbot = groups.get("bingbot", star)
-        if any(rule == ("disallow", "/") for rule in bbot):
+        b_scope = robots_scope(bbot)
+        if b_scope == "blocked":
             self.add("critical", "B4", "[Bing] robots.txt blocks Bingbot entirely (also removes the site from Copilot)", url)
+        elif b_scope == "mostly blocked":
+            self.add("warning" if robots_path_allowed(bbot, path) else "critical", "B4",
+                     "[Bing] robots.txt blocks the site for Bingbot (also affects Copilot) except the paths it allows", url, allowed_paths(bbot))
+        elif not robots_path_allowed(bbot, path):
+            self.add("warning", "B4", "[Bing] robots.txt disallows the audited path for Bingbot", base, path)
         delays = {ua: v for ua, rules in groups.items() for k, v in rules if k == "crawl-delay"}
         for ua, v in delays.items():
             self.add("warning" if ua in ("bingbot", "*") else "info", "B6",
@@ -603,14 +794,29 @@ class Audit:
             if sm in seen_maps:
                 continue
             seen_maps.add(sm)
-            r, _chain = fetch_follow(sm, self.ua, self.timeout)
+            r, _chain = self.fetch_follow(sm)
             if r.error or r.status != 200:
-                self.add("critical" if len(seen_maps) == 1 else "warning", "2", "Sitemap unreachable", sm,
-                         r.error or r.status)
+                if r.error and r.error.startswith("scope:"):
+                    self.add("info", "2", "Sitemap not fetched (outside allowed network scope)", sm, r.error)
+                else:
+                    self.add("critical" if len(seen_maps) == 1 else "warning", "2", "Sitemap unreachable", sm, r.error or r.status)
                 continue
             body = r.body
-            if sm.endswith(".gz"):
-                body = _gunzip(body)
+            if r.truncated:
+                self.add("warning", "2", "Sitemap exceeds the audit's body cap; contents not fully verified", sm)
+                continue
+            if body.startswith(b"\x1f\x8b"):
+                try:
+                    body, cut = _gunzip(body)
+                except ValueError as e:
+                    self.add("warning", "2", "Invalid compressed sitemap", sm, e)
+                    continue
+                if cut:
+                    self.add("warning", "2", "Compressed sitemap exceeds audit body cap; sample incomplete", sm)
+                    continue
+            if re.search(br"<!\s*(DOCTYPE|ENTITY)\b", body, re.I):
+                self.add("warning", "2", "Sitemap contains unsupported DTD/entity declarations; not parsed", sm)
+                continue
             try:
                 root = ElementTree.fromstring(body)
             except ElementTree.ParseError as e:
@@ -639,7 +845,10 @@ class Audit:
         bad, redirected_only = [], []
         step = max(1, len(urls) // sample)
         for u in urls[::step][:sample]:
-            r = fetch(u, self.ua, self.timeout)
+            r = self.fetch(u)
+            if r.error and r.error.startswith("scope:"):
+                self.add("info", "2", "Sitemap URL not fetched (outside allowed network scope)", u, r.error)
+                continue
             if r.error or r.status != 200:
                 bad.append(f"{u} [{r.status or r.error}]")
                 if not r.error and 300 <= r.status < 400:
@@ -653,13 +862,16 @@ class Audit:
 
     # ------------------------------------------------------------------ page-level
     def audit_page(self, url: str, depth: int = 0, deep_checks: bool = False) -> Optional[PageResult]:
-        r, chain = fetch_follow(url, self.ua, self.timeout)
+        r, chain = self.fetch_follow(url)
         final = r.url
         pr = PageResult(url=url, final_url=final, status=r.status if not r.error else f"ERROR {r.error}",
                         depth=depth, elapsed_ms=int(r.elapsed * 1000))
         self.pages[url] = pr
         if r.error:
-            self.add("critical", "9, 131", "Page could not be fetched", url, r.error)
+            if r.error.startswith("scope:"):
+                self.add("info", "9", "Page not fetched (outside allowed network scope)", url, r.error)
+            else:
+                self.add("critical", "9, 131", "Page could not be fetched", url, r.error)
             return pr
         hops = len(chain) - 1
         temp = [u for u, st in chain if st in (302, 307)]
@@ -671,6 +883,9 @@ class Audit:
         if r.status >= 500:
             self.add("critical", "131", f"Server error {r.status}", url)
             return pr
+        if 300 <= r.status < 400:
+            self.add("warning", "23", f"Unresolved redirect response ({r.status})", url)
+            return pr
         if r.status >= 400:
             if depth == 0:
                 self.add("critical", "9", f"Page returns {r.status}", url)
@@ -679,15 +894,25 @@ class Audit:
             return pr  # already analysed via another URL (redirect): don't duplicate findings
         self._analyzed_finals.add(norm(final))
         ctype = r.header("content-type")
-        if "html" not in ctype:
+        if "html" not in ctype.lower():
+            header_parser = PageParser()
+            google = robots_directives(header_parser, r.header("x-robots-tag"), ("googlebot",))
+            bing = robots_directives(header_parser, r.header("x-robots-tag"), ("bingbot", "msnbot"))
+            pr.noindex = bool({"noindex", "none"} & google)
+            if pr.noindex:
+                self.add("warning", "21", "Non-HTML resource has X-Robots-Tag noindex for Google", url)
+            if {"noindex", "none"} & bing and not pr.noindex:
+                self.add("warning", "21, B4", "Non-HTML resource has X-Robots-Tag noindex for Bing", url)
             return pr
         html = decode_body(r)
         # Googlebot crawls only the first 2 MB of each file for Google Search, measured uncompressed
         # (developers.google.com/search/docs/crawling-indexing/googlebot, checked 2026-11-28).
-        if len(r.body) > GOOGLEBOT_HTML_LIMIT or r.truncated:
+        if len(r.body) > GOOGLEBOT_HTML_LIMIT:
             self.add("warning", "126, 6", "HTML is larger than 2 MB (uncompressed): Googlebot only crawls the first 2 MB of each "
                      "HTML file for Google Search, so what lies beyond is not considered for indexing, and the page is very heavy "
                      "for users", url)
+        if r.truncated:
+            self.add("info", "126", "HTML truncated at audit body cap; absence findings may be inconclusive", url)
         p = PageParser()
         try:
             p.feed(html)
@@ -695,20 +920,22 @@ class Audit:
             self.add("warning", "25", "The HTML could not be fully parsed", url, e)
 
         # ---- indexability
-        robots_meta = " ".join(filter(None, [p.meta(name="robots"), p.meta(name="googlebot")])).lower()
-        xrobots = r.header("x-robots-tag").lower()
-        pr.noindex = "noindex" in robots_meta or "noindex" in xrobots or "none" in robots_meta.split(",")
+        robots_meta = " ".join(m.get("content", "") for m in p.metas if m.get("name", "").lower() in ("robots", "googlebot"))
+        xrobots = r.header("x-robots-tag")
+        google = robots_directives(p, xrobots, ("googlebot",))
+        bing = robots_directives(p, xrobots, ("bingbot", "msnbot"))
+        pr.noindex = bool({"noindex", "none"} & google)
         if pr.noindex:
             sev = "critical" if depth == 0 else "warning"
-            self.add(sev, "4, 21, 120", "Page has noindex (meta robots or X-Robots-Tag)", url, robots_meta or xrobots)
-        bing_meta = " ".join(filter(None, [p.meta(name="robots"), p.meta(name="bingbot"), p.meta(name="msnbot")])).lower()
-        directives = bing_meta + " " + xrobots
-        if not pr.noindex:
-            if "noarchive" in directives:
-                self.add("warning", "37, B8", "[Bing] noarchive: content is excluded from Copilot answers and grounding", url, directives.strip())
-            if "nocache" in directives:
-                self.add("warning", "37, B8", "[Bing] nocache: Copilot may only use URL, title and snippet", url, directives.strip())
-            if "nosnippet" in directives or "data-nosnippet" in html:
+            self.add(sev, "4, 21, 120", "Page has noindex (meta robots or X-Robots-Tag) for Google", url, robots_meta or xrobots)
+        if {"noindex", "none"} & bing and not pr.noindex:
+            self.add("warning", "B4, 21", "[Bing] Page has noindex for Bing only", url)
+        if not ({"noindex", "none"} & bing):
+            if "noarchive" in bing:
+                self.add("warning", "37, B8", "[Bing] noarchive: content is excluded from Copilot answers and grounding", url)
+            if "nocache" in bing:
+                self.add("warning", "37, B8", "[Bing] nocache: Copilot may only use URL, title and snippet", url)
+            if "nosnippet" in bing or "data-nosnippet" in html:
                 self.add("info", "B8", "[Bing] nosnippet/data-nosnippet: no captions in Bing and weaker Copilot citations", url)
         canon = p.link_rel("canonical")
         if not canon:
@@ -778,7 +1005,7 @@ class Audit:
                     self.add("warning", "137", f"Invalid hreflang code: {lg}", url)
         if depth == 0 and deep_checks:
             has_meta = bool(p.meta(name="msvalidate.01"))
-            bsa = fetch(urllib.parse.urljoin(final, "/BingSiteAuth.xml"), self.ua, self.timeout)
+            bsa = self.fetch(urllib.parse.urljoin(final, "/BingSiteAuth.xml"))
             has_file = bsa.status == 200 and b"<user>" in bsa.body.lower()
             self.site["bing_verification"] = {"msvalidate.01": has_meta, "BingSiteAuth.xml": has_file}
             if not (has_meta or has_file):
@@ -885,6 +1112,9 @@ class Audit:
         except Exception as e:
             self.add("info", "127", "Could not render the page in headless Chromium", url, f"{type(e).__name__}: {e}")
             return
+        if getattr(self.renderer, "blocked", 0):
+            self.add("info", "127", "Render blocked out-of-scope or non-read network requests; comparison may be incomplete", url,
+                     f"{self.renderer.blocked} request(s) blocked")
         p_r = PageParser()
         try:
             p_r.feed(rendered_html)
@@ -1070,7 +1300,7 @@ class Audit:
         if not csp:
             self.add("info", "29", "No Content-Security-Policy", url)
         if h.get("content-encoding", "").lower() not in ("gzip", "br", "zstd", "deflate") and len(r.body) > 2000:
-            rb = fetch(url, self.ua, self.timeout, extra_headers={"Accept-Encoding": "br, gzip"})
+            rb = self.fetch(url, extra_headers={"Accept-Encoding": "br, gzip"})
             if rb.header("content-encoding").lower() not in ("gzip", "br", "zstd", "deflate"):
                 self.add("warning", "12", "HTML is not served compressed (gzip/brotli)", url)
         etag, lm = h.get("etag"), h.get("last-modified")
@@ -1078,14 +1308,14 @@ class Audit:
                               "last-modified": bool(lm), "cdn": cdn_hint(h)}
         if etag or lm:
             extra = {"If-None-Match": etag} if etag else {"If-Modified-Since": lm}
-            rc = fetch(final, self.ua, self.timeout, extra_headers=extra)
+            rc = self.fetch(final, extra_headers=extra)
             self.site["cache"]["conditional_304"] = rc.status == 304
             if rc.status != 304:
                 self.add("info", "125", f"Conditional request returns {rc.status} instead of 304", url)
         else:
             self.add("info", "125", "No ETag or Last-Modified (304 responses impossible)", url)
         probe = urllib.parse.urljoin(final, "/this-url-should-not-exist-" + str(int(time.time())))
-        rp, pchain = fetch_follow(probe, self.ua, self.timeout)
+        rp, pchain = self.fetch_follow(probe)
         redirected = len(pchain) > 1
         if not rp.error and rp.status == 200:
             msg = "Non-existent URLs redirect to a 200 page (soft 404)" if redirected else "Non-existent URLs return 200 (soft 404)"
@@ -1096,7 +1326,7 @@ class Audit:
 
     def check_indexnow(self, base: str, key: str):
         url = urllib.parse.urljoin(base, f"/{key}.txt")
-        r = fetch(url, self.ua, self.timeout)
+        r = self.fetch(url)
         ok = r.status == 200 and decode_body(r).strip() == key
         self.site["indexnow"] = {"key_file": url, "valid": ok}
         if not ok:
@@ -1197,10 +1427,8 @@ def norm_strict(u: str) -> str:
 
 def norm(u: str) -> str:
     s = urllib.parse.urlsplit(u)
-    path = s.path or "/"
-    if path != "/" and path.endswith("/"):
-        path = path[:-1]
-    return urllib.parse.urlunsplit((s.scheme.lower(), (s.netloc or "").lower(), path, s.query, ""))
+    # A trailing slash can be a different resource. Do not silently deduplicate it.
+    return norm_strict(u)
 
 
 def jsonld_types(data) -> list[str]:
@@ -1254,6 +1482,74 @@ def _price_visible(price, text: str) -> bool:
     return target in seen
 
 
+def robots_directives(parser, xrobots: str, agents: tuple[str, ...]) -> set[str]:
+    names = {"robots", *agents}
+    tokens = set()
+    def add(value):
+        value = re.sub(r"\b(max-snippet|max-image-preview|max-video-preview)\s*:\s*[^,\s]+", "", value.lower())
+        tokens.update(re.findall(r"(?:^|[\s,])([a-z][a-z-]*)(?=[\s,]|$)", value))
+    for m in parser.metas:
+        if m.get("name", "").lower() in names:
+            add(m.get("content", ""))
+    parameter_directives = {"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"}
+    for header in xrobots.splitlines():
+        target = ""
+        for part in header.split(","):
+            part = part.strip().lower()
+            match = re.match(r"^([a-z][a-z0-9_-]*):\s*(.*)$", part)
+            if match and match[1] not in parameter_directives:
+                target, part = match[1], match[2]
+            if not target or target in agents:
+                add(part)
+    return tokens
+
+
+def robots_path_allowed(rules, path: str) -> bool:
+    """Longest matching Allow/Disallow wins; Allow wins ties. No matching rule allows crawl."""
+    matches = []
+    for kind, value in rules:
+        if kind not in ("allow", "disallow") or not value:
+            continue
+        end = value.endswith("$")
+        pattern = value[:-1] if end else value
+        parts = pattern.split("*")
+        # No regex backtracking over attacker-supplied wildcard chains.
+        if len(parts) == 1:
+            applies = path == pattern if end else path.startswith(pattern)
+        else:
+            applies = path.startswith(parts[0])
+            pos = len(parts[0])
+            final = len(parts) - 1
+            for index, part in enumerate(parts[1:], 1):
+                if not applies:
+                    break
+                if end and index == final:
+                    found = len(path) - len(part) if path.endswith(part) else -1
+                    applies = found >= pos
+                else:
+                    found = path.find(part, pos)
+                    applies = found >= 0
+                pos = found + len(part)
+        if applies:
+            matches.append((len(pattern.replace("*", "")), kind == "allow"))
+    return max(matches, default=(0, True))[1]
+
+
+def robots_scope(rules) -> str:
+    """"blocked" (whole site), "mostly blocked" (whole site except allowed paths) or "allowed".
+
+    Excluding some paths such as /api/ is normal and still counts as "allowed". The probe is a path no
+    real rule names, so only site-wide rules can match it.
+    """
+    if robots_path_allowed(rules, "/0seoproprobe0"):
+        return "allowed"
+    return "mostly blocked" if any(k == "allow" and v for k, v in rules) else "blocked"
+
+
+def allowed_paths(rules) -> str:
+    return "Allow: " + ", ".join(v for k, v in rules if k == "allow" and v)
+
+
 def parse_robots(text: str) -> dict:
     """Return {lowercase user-agent: [(directive, value)]}. Simplified, but enough to detect blocks."""
     groups: dict[str, list] = {}
@@ -1275,8 +1571,7 @@ def parse_robots(text: str) -> dict:
             last_was_ua = False
             for ua in current:
                 groups.setdefault(ua, []).append((k, v))
-        else:
-            last_was_ua = False
+        # Unknown directives (e.g. Sitemap) do not start a new user-agent group.
     for ua, rules in groups.items():  # an explicit "Allow: /" cancels "Disallow: /"
         if ("allow", "/") in rules and ("disallow", "/") in rules:
             groups[ua] = [r for r in rules if r != ("disallow", "/")]
@@ -1298,10 +1593,17 @@ def _first_num(s: str) -> int:
     return int(m.group()) if m else 999
 
 
+def md_text(value) -> str:
+    """Untrusted evidence remains literal text even in Markdown engines permitting raw HTML."""
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    text = htmllib.escape(text, quote=False)
+    return re.sub(r"([\\`*_[\]{}|])", r"\\\1", text)
+
+
 def render_markdown(audit: Audit, start: str) -> str:
     f = sorted(audit.findings, key=lambda x: (SEVERITY_ORDER[x.severity], _first_num(x.practices)))
     counts = Counter(x.severity for x in f)
-    lines = [f"# SEO audit — {start}", "",
+    lines = [f"# SEO audit — {md_text(start)}", "",
              f"_Generated {time.strftime('%Y-%m-%d %H:%M')} by seo_audit.py {__version__} (seo-pro) · pages analysed: {len(audit.pages)}_", "",
              "| Severity | Count |", "|---|---|"]
     for s in ("critical", "warning", "info"):
@@ -1313,8 +1615,8 @@ def render_markdown(audit: Audit, start: str) -> str:
             continue
         lines += [f"## {SEV_LABEL[s]}", "", "| Practice | Finding | URL | Evidence |", "|---|---|---|---|"]
         for x in items:
-            ev = x.evidence.replace("|", "\\|").replace("\n", " ")
-            lines.append(f"| {x.practices} | {x.message} | {x.url} | {ev} |")
+            ev = md_text(x.evidence)
+            lines.append(f"| {md_text(x.practices)} | {md_text(x.message)} | {md_text(x.url)} | {ev} |")
         lines.append("")
     rb = audit.site.get("robots", {})
     if rb.get("bots"):
@@ -1330,19 +1632,19 @@ def render_markdown(audit: Audit, start: str) -> str:
             lines.append(f"- BWT verification: msvalidate.01 {'yes' if bv['msvalidate.01'] else 'no'} · BingSiteAuth.xml {'yes' if bv['BingSiteAuth.xml'] else 'no'}")
         if audit.site.get("indexnow"):
             ix = audit.site["indexnow"]
-            lines.append(f"- IndexNow key file: {ix['key_file']} → {'valid' if ix['valid'] else 'INVALID'}")
+            lines.append(f"- IndexNow key file: {md_text(ix['key_file'])} → {'valid' if ix['valid'] else 'INVALID'}")
         if rb.get("crawl_delay"):
-            lines.append(f"- crawl-delay: {rb['crawl_delay']}")
+            lines.append(f"- crawl-delay: {md_text(rb['crawl_delay'])}")
         lines += ["", "_See references/engines/bing.md for B-practices._", ""]
     rm = audit.site.get("redirect_map")
     if rm:
         c = rm["counts"]
-        lines += ["## Redirect map", "", f"- File: {rm['file']} · rows: {rm['rows']} · ok: {c.get('ok', 0)} · critical: "
+        lines += ["## Redirect map", "", f"- File: {md_text(rm['file'])} · rows: {rm['rows']} · ok: {c.get('ok', 0)} · critical: "
                   f"{c.get('critical', 0)} · warning: {c.get('warning', 0)} · info: {c.get('info', 0)}", ""]
         bad = [x for x in rm["results"] if x["problems"]]
         if bad:
             lines += ["| Old URL | Expected | First | Hops | Final | Status | Problems |", "|---|---|---|---|---|---|---|"]
-            lines += [f"| {x['old']} | {x['expected']} | {x['first']} | {x['hops']} | {x['final']} | {x['final_status']} | {x['problems']} |"
+            lines += ["| " + " | ".join(md_text(x[k]) for k in ('old', 'expected', 'first', 'hops', 'final', 'final_status', 'problems')) + " |"
                       for x in bad[:100]]
             lines.append("")
         lines += ["_Rules: permanent single-hop 301/308 to an equivalent destination that returns 200; 404/410 for retired "
@@ -1350,17 +1652,17 @@ def render_markdown(audit: Audit, start: str) -> str:
     up = audit.site.get("url_parameters")
     if up:
         lines += ["## URL parameters in internal links", "", "| Parameter | Kind | Distinct URLs |", "|---|---|---|"]
-        lines += [f"| `{k}` | {v['kind']} | {v['distinct_urls']} |" for k, v in list(up.items())[:20]]
+        lines += [f"| {md_text(k)} | {md_text(v['kind'])} | {v['distinct_urls']} |" for k, v in list(up.items())[:20]]
         lines += ["", "_Decide per parameter: curated indexable facet, controlled combination, canonical-only (tracking) or 404 "
                   "(impossible filter). Don't block already-indexed facets in robots.txt before removing them "
                   "(practice 20, `verticals/ecommerce.md` E5)._", ""]
     sm = audit.site.get("sitemap")
     if sm:
-        lines += ["## Sitemap", "", f"- Files: {', '.join(sm['files'])}", f"- URLs listed: {sm['url_count']}", ""]
+        lines += ["## Sitemap", "", f"- Files: {md_text(', '.join(sm['files']))}", f"- URLs listed: {sm['url_count']}", ""]
     if audit.site.get("cache"):
         c = audit.site["cache"]
-        lines += ["## Caching and CDN", "", f"- CDN/server: {c.get('cdn') or 'unknown'}",
-                  f"- Cache-Control: `{c.get('cache-control') or '—'}`",
+        lines += ["## Caching and CDN", "", f"- CDN/server: {md_text(c.get('cdn') or 'unknown')}",
+                  f"- Cache-Control: {md_text(c.get('cache-control') or '—')}",
                   f"- ETag: {'yes' if c.get('etag') else 'no'} · Last-Modified: {'yes' if c.get('last-modified') else 'no'}"
                   f" · conditional 304: {'yes' if c.get('conditional_304') else 'no'}", ""]
     lines += ["## Pages", "", "| URL | Status | Depth | ms | Words | Title | H1 | noindex | JSON-LD |",
@@ -1368,15 +1670,15 @@ def render_markdown(audit: Audit, start: str) -> str:
     for p in sorted(audit.pages.values(), key=lambda x: (x.depth, x.url)):
         t = (p.title[:60] + "…") if len(p.title) > 60 else p.title
         h1 = (p.h1[0][:40] if p.h1 else "—").replace("|", "/")
-        lines.append(f"| {p.url} | {p.status} | {p.depth} | {p.elapsed_ms} | {p.words} | {t.replace('|', '/')} | {h1} | "
-                     f"{'yes' if p.noindex else ''} | {', '.join(sorted(set(p.jsonld_types)))[:60]} |")
+        lines.append(f"| {md_text(p.url)} | {md_text(p.status)} | {p.depth} | {p.elapsed_ms} | {p.words} | {md_text(t)} | {md_text(h1)} | "
+                     f"{'yes' if p.noindex else ''} | {md_text(', '.join(sorted(set(p.jsonld_types)))[:60])} |")
     rd = audit.site.get("render")
     if rd:
         lines += ["## Served HTML vs rendered DOM", "", "| URL | Words served → rendered | Internal links served → rendered | Differences |",
                   "|---|---|---|---|"]
         for u, s in rd.items():
             d = ", ".join(s["differences"]) or "none"
-            lines.append(f"| {u} | {s['served_words']} → {s['rendered_words']} | {s['served_links']} → {s['rendered_links']} | {d} |")
+            lines.append(f"| {md_text(u)} | {s['served_words']} → {s['rendered_words']} | {s['served_links']} → {s['rendered_links']} | {md_text(d)} |")
         lines += ["", "_Rendered in headless Chromium with a mobile viewport. What only exists after JavaScript is invisible to "
                   "crawlers that don't render (most AI agents) and delayed for Google (practices 25, 127)._", ""]
     js_note = ("JavaScript was rendered for comparison (--render)" if rd else
@@ -1478,6 +1780,8 @@ def main(argv=None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="Technical SEO audit (seo-pro skill by blackwings.dev)")
     ap.add_argument("url", nargs="?", help="Start URL (e.g. https://example.com)")
+    ap.add_argument("--allow-origin", action="append", default=[], help="Additional explicitly authorized HTTP(S) origin (e.g. migrated host or CDN); repeatable")
+    ap.add_argument("--allow-private", action="store_true", help="Let the start URL and --allow-origin origins resolve to your own private network (LAN, VPN); never cloud metadata addresses")
     ap.add_argument("--crawl", type=int, default=0, help="Crawl up to N internal pages (0 = start URL only)")
     ap.add_argument("--delay", type=float, default=0.5, help="Seconds to wait between crawled pages (default 0.5; be polite)")
     ap.add_argument("--urls", help="File with one URL per line to audit without crawling (alert mode)")
@@ -1501,7 +1805,11 @@ def main(argv=None) -> int:
 
     if not args.url and not args.urls and not args.redirect_map:
         ap.error("provide a URL, --urls file.txt or --redirect-map map.csv")
+    if args.crawl < 0 or args.timeout <= 0 or args.delay < 0:
+        ap.error("crawl and delay must be non-negative and timeout positive")
     audit = Audit(args.user_agent, args.timeout)
+    for origin in args.allow_origin:
+        audit.scope.authorize(origin, variants=False, private=args.allow_private)
     audit.delay = 0.0 if args.delay < 0 else args.delay
 
     if args.redirect_map and not args.url and not args.urls:
@@ -1513,7 +1821,7 @@ def main(argv=None) -> int:
         return 1 if any(SEVERITY_ORDER[x.severity] <= SEVERITY_ORDER[args.fail_on] for x in audit.findings) else 0
 
     if args.render:
-        audit.renderer = Renderer(args.user_agent, args.timeout, args.render_wait)
+        audit.renderer = Renderer(args.user_agent, args.timeout, args.render_wait, scope=audit.scope)
     try:
         return _run_site(audit, args)
     finally:
@@ -1524,12 +1832,22 @@ def main(argv=None) -> int:
 def _run_site(audit: Audit, args) -> int:
     if args.urls:
         with open(args.urls, encoding="utf-8-sig") as fh:
-            urls = [l.strip() for l in fh if l.strip() and not l.startswith("#")]
+            urls = [l.strip() for l in fh if l.strip() and not l.lstrip().startswith("#")]
+        if not urls:
+            raise ValueError("URL list is empty")
+        for u in urls:
+            audit.scope.authorize(u)
+        failed_targets = False
         for i, u in enumerate(urls):
-            audit.audit_page(u, 0, deep_checks=(i == 0))
-        start = urls[0] if urls else ""
+            page = audit.audit_page(u, 0, deep_checks=(i == 0))
+            failed_targets |= page is None or isinstance(page.status, str)
+        start = urls[0]
+        if failed_targets:
+            write_outputs(audit, start, args)
+            return 2  # an explicitly requested URL was not verified; CI must not report success
     else:
-        start = args.url if re.match(r"https?://", args.url) else "https://" + args.url
+        start = args.url if re.match(r"https?://", args.url, re.I) else "https://" + args.url
+        audit.scope.authorize(start, private=args.allow_private)
         first = audit.audit_page(start, 0, deep_checks=True)
         if first is None or isinstance(first.status, str):
             write_outputs(audit, start, args)

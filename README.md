@@ -207,7 +207,7 @@ light in context.
 
 ## The auditor
 
-`seo_audit.py` runs anywhere with Python 3.9+ — nothing to install.
+`seo_audit.py` runs with Python 3.9+ — nothing to install. It validates explicitly authorised origins (plus normal HTTP/HTTPS/www variants), HTTP(S) URLs and destination DNS. Follow cross-domain migrations or CDNs only using a user-authorised `--allow-origin https://new.example.com` (repeatable). Non-public DNS/IPs are blocked except explicit loopback development targets and, with `--allow-private`, the LAN or VPN origins you name (never cloud metadata addresses). Behind a proxy that resolves names itself, the address cannot be checked locally and the script says so. Compressed and decoded responses are capped at 5 MB by default; large sitemaps may need an authorised external sitemap tool. A scope exclusion is not proof that a URL is broken. `--render` runs JS in a disposable browser, blocks requests outside scope and methods other than GET/HEAD in the route handler; it may produce an incomplete DOM. This client-side guard is **not** a server-grade SSRF sandbox: use egress controls and avoid hostile/private-service environments.
 
 ```bash
 python3 seo_audit.py https://example.com --crawl 100 --output report.md --json report.json
@@ -279,6 +279,8 @@ With the plugin installed, four commands (markdown files in `plugins/seo-pro/com
 | `/seo-pro:clusters <keywords or file>` | `keyword_data.py`: dry run, volumes, SERPs, clusters by shared top-10 URLs |
 | `/seo-pro:brief <keyword>` | Content brief from the real top 10, related ideas and Search Console data when you have it; anything not measured is marked as an assumption |
 
+Logs can contain sensitive URLs and IPs. The log report omits impostor IPs and query values by default; `--include-sensitive` is only for authorised private incident analysis. Paths may still contain private data: review before sharing.
+
 ## Keyword data (DataForSEO)
 
 `keyword_data.py` (dependency-free) uses the DataForSEO API: `kw-volume` (Google Ads volume, CPC
@@ -296,7 +298,7 @@ Defaults are
 Spain and Spanish (`--location-code 2724 --language-code es`). Every request is billed by
 DataForSEO: the script prints the cost the API returns, `--max-keywords` (default 200) refuses
 longer lists instead of truncating them, and `--dry-run` shows the requests without credentials
-or cost.
+or cost. The skill goes ahead without asking up to 25 requests and $0.50 of reported cost per task, and asks once before going beyond that or any budget you set. `--max-requests` limits the invocation's requests; `--stop-after-cost` stops before the next request once the provider-reported cost reaches the threshold, but a single request can exceed it. Paid POSTs are never automatically retried after ambiguous network failures. CSV exports prefix text that could be interpreted as spreadsheet formulas; for exact keyword records use JSON. Do not upload private search terms or logs to providers without approval.
 
 ```bash
 export DATAFORSEO_LOGIN=...      # API credentials from app.dataforseo.com/api-access

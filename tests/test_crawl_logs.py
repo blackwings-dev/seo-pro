@@ -57,7 +57,7 @@ class CrawlLogsTest(unittest.TestCase):
         _, md = run(str(FIXTURES / "access.log"), "--ranges-dir", str(FIXTURES / "ranges"), "--verify", "none",
                     "--sitemap-urls", str(FIXTURES / "sitemap-urls.txt"))
         self.assertIn("Never fetched with a 200: 1", md)
-        self.assertIn("`/about`", md)
+        self.assertIn("- /about", md)
 
     def test_gzip_and_jsonl_with_host_filter(self):
         gz = os.path.join(self.tmp, "a.log.gz")

@@ -37,7 +37,7 @@ def err(msg: str):
 
 
 def md_files() -> list[Path]:
-    files = sorted(SKILL.rglob("*.md")) + [ROOT / "README.md", ROOT / "CHANGELOG.md"]
+    files = sorted(SKILL.rglob("*.md")) + sorted((ROOT / "plugins" / "seo-pro" / "commands").glob("*.md")) + [ROOT / "README.md", ROOT / "CHANGELOG.md"]
     return [f for f in files if f.exists()]
 
 
@@ -53,7 +53,14 @@ def strip_code_blocks(text: str) -> str:
 
 
 def check_ids(ids: set[str]):
-    for f in sorted(SKILL.rglob("*.md")):
+    from collections import Counter
+    core = Counter()
+    for f in (SKILL / "references").glob("phase-*.md"):
+        core.update(i for i in HEADING_RX.findall(f.read_text(encoding="utf-8")) if i.isdigit())
+    for i in range(1, 161):
+        if core[str(i)] != 1:
+            err(f"Core practice {i} must occur once in phase references, found {core[str(i)]}")
+    for f in sorted(SKILL.rglob("*.md")) + sorted((ROOT / "plugins" / "seo-pro" / "commands").glob("*.md")):
         text = strip_code_blocks(f.read_text(encoding="utf-8"))
         for m in ID_RX.finditer(text):
             ident = m.group(1) + m.group(2)
