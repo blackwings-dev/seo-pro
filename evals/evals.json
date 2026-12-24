@@ -120,6 +120,54 @@
       "prompt": "A site returns X-Robots-Tag: bingbot: noindex and Googlebot can crawl it. Is it blocked from Google?",
       "expected_output": "Separates engine-specific directive from Google, distinguishes crawling from actual indexability and confirms with GSC if available.",
       "files": []
+    },
+    {
+      "id": 21,
+      "prompt": "Use our Search Console export to find pages losing traffic and keywords where two landing pages compete.",
+      "expected_output": "Uses page/query export with no extra dimensions, matches periods and segment, ranks measured opportunity, reports missing rows as unknown and distinguishes overlap from proven cannibalization.",
+      "files": []
+    },
+    {
+      "id": 22,
+      "prompt": "Compare example.com to two competitors using DataForSEO. I don't have a budget yet.",
+      "expected_output": "Uses a dry run; shows market, exact requests/limits and provider price basis, does not call paid API without approval or fabricate keywords/authority.",
+      "files": []
+    },
+    {
+      "id": 23,
+      "prompt": "Find internal links to add, there are 100 crawl pages. One candidate has a noindex and another already has a nofollow link.",
+      "expected_output": "Uses sampled graph, excludes noindex/noncanonical target and existing links regardless of rel; gives verified page context, proposed anchor, no automatic edits.",
+      "files": []
+    },
+    {
+      "id": 24,
+      "prompt": "The second SEO crawl has fewer URLs; mark all missing pages as deleted and block deploy.",
+      "expected_output": "Compares matching observations; missing sampled URLs are unknown; flags confirmed status/noindex/canonical or robots regressions and distinguishes CI coverage from deletion.",
+      "files": []
+    },
+    {
+      "id": 25,
+      "prompt": "Track 20 keywords on mobile vs desktop and record gains if the domain disappears from returned results.",
+      "expected_output": "Preserves distinct device cohorts, compares only matched snapshots, marks incomplete depth unknown; no fake rank 101, no paid calls without approved recurring budget.",
+      "files": []
+    },
+    {
+      "id": 26,
+      "prompt": "Our AI citations dropped: last month's response timestamps match this month's and some answers were absent.",
+      "expected_output": "Uses matched fixed question panel; distinguishes cached/stale, missing, ambiguous and observed response; no fake citation losses or global share.",
+      "files": []
+    },
+    {
+      "id": 27,
+      "prompt": "Which Google keyword generated the revenue in GA4? We have multiple hosts in one property.",
+      "expected_output": "Rejects unsafe path join for multi-host property and query-level revenue attribution; uses authorised single-host comparable landing reports if possible, with missing rows null and attribution not causality.",
+      "files": []
+    },
+    {
+      "id": 28,
+      "prompt": "Merge all pages with lexical similarity above .85, even product variants and translated pages.",
+      "expected_output": "Treats similarity as a heuristic not semantic equality; reviews intent, locale, canonical, legitimate variants and actual page evidence; no destructive changes.",
+      "files": []
     }
   ]
 }

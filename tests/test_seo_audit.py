@@ -65,6 +65,17 @@ class AuditTest(unittest.TestCase):
         self.assertIn("Fix first", html)
         self.assertNotIn("<script src", html)  # self-contained
 
+    def test_content_signals_end_to_end_and_off_by_default(self):
+        import seo_intelligence as si
+        _, data, _ = self.audit()
+        self.assertTrue(all(not p["content_signals"] for p in data["pages"]))
+        _, data, _ = self.audit("--content-signals")
+        self.assertTrue(any(p["content_signals"].get("method") == "served-lexical-v1" for p in data["pages"]))
+        self.assertTrue(data["site"]["measurement"]["content_signals"])
+        graph = si.graph(data)
+        self.assertEqual(graph["sampled_pages"], len(data["pages"]))
+        self.assertGreater(graph["eligible_pages"], 0)
+
     def test_fail_on_exit_code(self):
         with redirect_stdout(io.StringIO()):
             code = seo_audit.main([self.base, "--skip-variants", "--skip-sitemap", "--fail-on", "warning"])

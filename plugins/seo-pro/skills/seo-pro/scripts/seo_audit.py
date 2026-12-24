@@ -24,6 +24,7 @@ Exit code: 0 when there are no findings at the --fail-on level (default "none"),
 from __future__ import annotations
 
 import argparse
+import hashlib
 import csv
 import html as htmllib
 import http.client
@@ -45,7 +46,7 @@ from html.parser import HTMLParser
 from typing import Optional
 from xml.etree import ElementTree
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 UA_DEFAULT = ("Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36 (compatible; seo-pro-audit/1.0)")
@@ -370,6 +371,7 @@ class PageParser(HTMLParser):
         self._cur_anchor = None
         self._cur_script = None
         self.text_parts = []
+        self.content_parts = []
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v if v is not None else "") for k, v in attrs}
@@ -447,6 +449,8 @@ class PageParser(HTMLParser):
             self._cur_anchor[2] += data
         if not self._in_head:
             self.text_parts.append(data)
+            if not any(t in ("nav", "header", "footer", "aside") for t in self._stack):
+                self.content_parts.append(data)
 
     def meta(self, name: str = None, prop: str = None) -> Optional[str]:
         for m in self.metas:
@@ -506,6 +510,9 @@ class PageResult:
     external_links: list = field(default_factory=list)
     jsonld_types: list = field(default_factory=list)
     rendered: dict = field(default_factory=dict)
+    html_parsed: bool = False
+    lang: str = ""
+    content_signals: dict = field(default_factory=dict)
 
 
 class Renderer:
@@ -629,6 +636,7 @@ class Audit:
         self.delay = 0.0
         self.renderer: Optional[Renderer] = None
         self.scope = NetworkScope()
+        self.content_signals = False
 
     def fetch(self, url, **kwargs):
         return fetch(url, self.ua, self.timeout, scope=self.scope, **kwargs)
@@ -787,6 +795,9 @@ class Audit:
         if query:
             path += "?" + query
         g_scope = robots_scope(gbot)
+        info["verified_rules"] = True
+        info["googlebot_scope"] = g_scope
+        info["rules_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if g_scope == "blocked":
             self.add("critical", "4", "robots.txt blocks the ENTIRE site for Googlebot (Disallow: /)", url)
         elif g_scope == "mostly blocked":
@@ -809,6 +820,7 @@ class Audit:
                      url, ", ".join(blocked_search))
         bbot = groups.get("bingbot", star)
         b_scope = robots_scope(bbot)
+        info["bingbot_scope"] = b_scope
         if b_scope == "blocked":
             self.add("critical", "B4", "[Bing] robots.txt blocks Bingbot entirely (also removes the site from Copilot)", url)
         elif b_scope == "mostly blocked":
@@ -962,6 +974,8 @@ class Audit:
         p = PageParser()
         try:
             p.feed(html)
+            pr.html_parsed = not r.truncated
+            pr.lang = (p.html_lang or "").strip().lower()
         except Exception as e:  # badly broken HTML
             self.add("warning", "25", "The HTML could not be fully parsed", url, e)
 
@@ -1114,6 +1128,14 @@ class Audit:
 
         # ---- content without JS / DOM size
         pr.words = p.word_count
+        if self.content_signals and pr.html_parsed:
+            # Opt-in, bounded lexical representation of served HTML only, never raw page text.
+            words = re.findall(r"[^\W\d_]{3,48}", " ".join(p.content_parts).casefold(), re.UNICODE)
+            stop = set("the and for with from this that are was have has your you our can will not all more about what how when into other los las una unos unas del para por con que como sus son más este esta estos estas sobre entre desde puede todo todos nuestro nuestra tus muy sin donde quien".split())
+            terms = Counter(w for w in words if w not in stop)
+            pr.content_signals = {"method": "served-lexical-v1", "word_count": len(words),
+                                  "terms": dict(terms.most_common(100)),
+                                  "sha256": hashlib.sha256(" ".join(words).encode("utf-8")).hexdigest()}
         if pr.words < 80 and not pr.noindex:
             self.add("critical" if depth == 0 else "warning", "25, 127",
                      f"Only {pr.words} words in the served HTML: content may depend on JavaScript", url)
@@ -1845,6 +1867,7 @@ def main(argv=None) -> int:
     ap.add_argument("--output", help="Write the Markdown report to this path")
     ap.add_argument("--json", help="Write findings as JSON to this path")
     ap.add_argument("--html", help="Write a self-contained HTML report to this path (for clients or the team)")
+    ap.add_argument("--content-signals", action="store_true", help="Opt-in lexical signals in JSON (private report: may reveal page terms)")
     ap.add_argument("--render", action="store_true", help="Also render each page in headless Chromium and compare served "
                                                           "HTML with the rendered DOM (needs Playwright)")
     ap.add_argument("--render-wait", type=int, default=1500, help="Extra milliseconds to wait after load when rendering")
@@ -1865,6 +1888,13 @@ def main(argv=None) -> int:
     if args.crawl < 0 or args.timeout <= 0 or args.delay < 0:
         ap.error("crawl and delay must be non-negative and timeout positive")
     audit = Audit(args.user_agent, args.timeout)
+    audit.content_signals = args.content_signals
+    # Two audits are only comparable when all of this is the same (seo_intelligence.py snapshot-compare).
+    audit.site["measurement"] = {
+        "user_agent": args.user_agent, "render": args.render, "render_wait": args.render_wait if args.render else None,
+        "content_signals": args.content_signals, "crawl_limit": args.crawl, "explicit_urls": bool(args.urls),
+        "skip_variants": args.skip_variants, "skip_sitemap": args.skip_sitemap,
+        "allow_origins": sorted(args.allow_origin), "allow_private": args.allow_private}
     for origin in args.allow_origin:
         audit.scope.authorize(origin, variants=False, private=args.allow_private)
     audit.delay = 0.0 if args.delay < 0 else args.delay

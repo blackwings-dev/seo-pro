@@ -49,7 +49,7 @@ import urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import search_data as _sd  # noqa: E402  (shared HTTP client with retries and CSV writer)
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 DFS_BASE = os.environ.get("DATAFORSEO_API_BASE", "https://api.dataforseo.com/v3")
 EP_VOLUME = "/keywords_data/google_ads/search_volume/live"
@@ -521,6 +521,7 @@ def parse_mentions(tasks: list[dict], urls: list[str], subpaths: bool, domains: 
                 sources = it.get("sources") or []
                 rows.append({
                     "question": it.get("question"), "ai_search_volume": it.get("ai_search_volume"),
+                    "sources_available": isinstance(it.get("sources"), list),
                     "platform": it.get("platform"), "cited_position": _cited_position(sources, urls, subpaths, domains, subdomains),
                     "first_response_at": it.get("first_response_at"), "last_response_at": it.get("last_response_at"),
                     "source_domains": [s.get("domain") for s in sources if s.get("domain")],

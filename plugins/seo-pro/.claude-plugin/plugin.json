@@ -1,7 +1,7 @@
 {
   "name": "seo-pro",
-  "version": "1.9.0",
-  "description": "Evidence-led, engine-aware SEO for Claude Code: an operating plan by business type, 160 core practices, Bing/Copilot, AI, video/image and other-engine layers, local, e-commerce, SaaS, publisher and YMYL layers, playbooks for migrations, measurement, reputation, programmatic pages and governance, an auditor with JavaScript rendering, a server-log analyser, slash commands, and Search Console, Bing, Core Web Vitals, DataForSEO keyword data and AI-citation tools",
+  "version": "2.0.0",
+  "description": "Evidence-led SEO and GEO for Claude Code: 160 core practices, engine/vertical playbooks, audits, crawl graph, logs, GSC opportunities, competitive and rank research, content review, immutable snapshots, GA4 and AI citation panels.",
   "author": {
     "name": "blackwings.dev",
     "url": "https://github.com/blackwings-dev"
@@ -54,6 +54,12 @@
     "crux",
     "keyword-research",
     "keyword-clustering",
-    "dataforseo"
+    "dataforseo",
+    "competitor-analysis",
+    "rank-tracking",
+    "seo-monitoring",
+    "cannibalization",
+    "ga4",
+    "internal-linking"
   ]
 }
